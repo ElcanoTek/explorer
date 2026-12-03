@@ -341,7 +341,7 @@
       "name": "get_download_link",
       "scope": "email:read",
       "title": "Get a download link",
-      "description": "Get a URL for one attachment (filename, from get_email's attachments) or one body link (url, from get_email's download_links), then fetch it into the workspace with the download_url tool. A cached link or an attachment comes back as a signed Explorer URL valid for 15 minutes (source cached / attachment); prefer it: the original report link has usually expired. A link the cache does not hold comes back as the live URL from the email (source live), which may no longer work. Pass exactly one of filename or url.",
+      "description": "Get a URL for one attachment or one download link, then fetch it into the workspace with the download_url tool. Pass filename (from get_email's attachments or download_links — preferred for archived body links with long presigned URLs) or url (from get_email's download_links). A cached link or an attachment comes back as a signed Explorer URL valid for 15 minutes (source cached / attachment); prefer it: the original report link has usually expired. A link the cache does not hold comes back as the live URL from the email (source live), which may no longer work. Pass exactly one of filename or url.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -355,7 +355,7 @@
           },
           "filename": {
             "type": "string",
-            "description": "An attachment filename exactly as get_email lists it."
+            "description": "An attachment filename or download_links filename as get_email lists it."
           },
           "url": {
             "type": "string",
