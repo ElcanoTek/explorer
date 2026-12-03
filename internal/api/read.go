@@ -217,6 +217,9 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 		// Fall back to matching filename against get_email's download_links
 		// (for example, archived Amazon DSP S3 reports with 1,500-char URLs).
 		dl, cached, found, lerr := a.inbox.FindCachedPayloadByFilename(ctx, key, filename)
+		if errors.Is(lerr, archive.ErrAmbiguousFilename) {
+			return nil, invalidArg("Multiple download links in this email share the filename %q; pass url from get_email's download_links instead.", filename)
+		}
 		if lerr != nil {
 			return nil, a.readError("get_download_link", lerr)
 		}

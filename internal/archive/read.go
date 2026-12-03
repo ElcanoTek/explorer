@@ -244,10 +244,15 @@ func (in *Inbox) FindCachedPayload(ctx context.Context, emailKey, rawURL string)
 	return DownloadLink{}, nil, false, nil
 }
 
+// ErrAmbiguousFilename is returned by FindCachedPayloadByFilename when an
+// email contains multiple distinct download links sharing the same filename.
+var ErrAmbiguousFilename = errors.New("multiple download links share that filename")
+
 // FindCachedPayloadByFilename resolves a download link of emailKey by its
 // extracted or archived filename (for example, "Report.csv" from
 // get_email's download_links). This lets callers fetch archived body links
-// without transcribing 1,500-character presigned URLs.
+// without transcribing 1,500-character presigned URLs. Returns
+// ErrAmbiguousFilename if more than one distinct link matches filename.
 func (in *Inbox) FindCachedPayloadByFilename(ctx context.Context, emailKey, filename string) (link DownloadLink, cached *CachedObject, found bool, err error) {
 	want := strings.TrimSpace(filename)
 	if want == "" {
@@ -277,23 +282,47 @@ func (in *Inbox) FindCachedPayloadByFilename(ctx context.Context, emailKey, file
 		}
 		return false
 	}
+	type candidate struct {
+		url      string
+		email    *EmailLink
+		manifest *ManifestLink
+	}
 	for _, ci := range []bool{false, true} {
-		for _, l := range e.Links {
-			if matches(l, ci) {
-				return in.resolveEmailLink(ctx, l)
+		seenURLs := make(map[string]bool)
+		var cands []candidate
+		for i := range e.Links {
+			l := &e.Links[i]
+			if !matches(*l, ci) || seenURLs[l.URL] {
+				continue
 			}
+			seenURLs[l.URL] = true
+			cands = append(cands, candidate{url: l.URL, email: l})
 		}
 		if e.Manifest != nil {
-			for _, ml := range e.Manifest.Links {
-				if !ml.Cached() || !strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
+			for i := range e.Manifest.Links {
+				ml := &e.Manifest.Links[i]
+				if !ml.Cached() || !strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") || seenURLs[ml.URL] {
 					continue
 				}
 				name := pathName(ml.ArchiveKey)
 				if (!ci && name == want) || (ci && strings.EqualFold(name, want)) {
-					link := DownloadLink{URL: ml.URL, FetchURL: ml.URL, LinkText: ml.AnchorText, Filename: name}
-					return link, &CachedObject{Key: ml.ArchiveKey, Filename: name, Size: ml.Size}, true, nil
+					seenURLs[ml.URL] = true
+					cands = append(cands, candidate{url: ml.URL, manifest: ml})
 				}
 			}
+		}
+		if len(cands) > 1 {
+			return DownloadLink{}, nil, false, ErrAmbiguousFilename
+		}
+		if len(cands) == 1 {
+			c := cands[0]
+			if c.email != nil {
+				return in.resolveEmailLink(ctx, *c.email)
+			}
+			ml := c.manifest
+			name := pathName(ml.ArchiveKey)
+			dl := DownloadLink{URL: ml.URL, FetchURL: ml.URL, LinkText: ml.AnchorText, Filename: name}
+			return dl, &CachedObject{Key: ml.ArchiveKey, Filename: name, Size: ml.Size}, true, nil
 		}
 	}
 	return DownloadLink{}, nil, false, nil
