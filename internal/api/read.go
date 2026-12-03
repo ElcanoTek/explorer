@@ -207,15 +207,24 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 	defer cancel()
 	if filename != "" {
 		att, err := a.inbox.Attachment(ctx, key, filename)
-		if errors.Is(err, archive.ErrNotFound) {
-			return nil, apiErr(http.StatusNotFound, "not_found",
-				"No attachment %q in this email; use a filename from get_email's attachments.", filename)
+		if err == nil {
+			return a.signed(r, t, apitoken.Download{Kind: "attachment", Key: key, Name: filename},
+				Body{"source": "attachment", "filename": safeName(att.Name), "size_bytes": len(att.Data)})
 		}
-		if err != nil {
+		if !errors.Is(err, archive.ErrNotFound) {
 			return nil, a.readError("get_download_link", err)
 		}
-		return a.signed(r, t, apitoken.Download{Kind: "attachment", Key: key, Name: filename},
-			Body{"source": "attachment", "filename": safeName(att.Name), "size_bytes": len(att.Data)})
+		// Fall back to matching filename against get_email's download_links
+		// (for example, archived Amazon DSP S3 reports with 1,500-char URLs).
+		dl, cached, found, lerr := a.inbox.FindCachedPayloadByFilename(ctx, key, filename)
+		if lerr != nil {
+			return nil, a.readError("get_download_link", lerr)
+		}
+		if !found {
+			return nil, apiErr(http.StatusNotFound, "not_found",
+				"No attachment or download link named %q in this email; use a filename from get_email's attachments or download_links.", filename)
+		}
+		return a.downloadLinkResponse(r, t, dl, cached)
 	}
 	dl, cached, found, err := a.inbox.FindCachedPayload(ctx, key, link)
 	if err != nil {
@@ -225,6 +234,10 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 		return nil, apiErr(http.StatusNotFound, "not_found",
 			"That url is not a download link of this email; use a url from get_email's download_links.")
 	}
+	return a.downloadLinkResponse(r, t, dl, cached)
+}
+
+func (a *API) downloadLinkResponse(r *http.Request, t *apitoken.Token, dl archive.DownloadLink, cached *archive.CachedObject) (Body, error) {
 	if cached == nil {
 		return Body{
 			"source": "live", "download_url": dl.FetchURL, "cached": false,

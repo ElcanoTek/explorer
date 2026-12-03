@@ -103,6 +103,24 @@ func TestDownloadLinksServeTheCachedCopyAndAttachments(t *testing.T) {
 		t.Fatalf("attachment %d %q", code, data)
 	}
 
+	// Passing a download_links filename (not a MIME attachment) also serves
+	// the cached copy without needing to transcribe a long presigned URL.
+	status, body = h.post("get_download_link", map[string]any{"s3_key": email, "filename": "report.csv"}, h.raw)
+	if status != http.StatusOK || body["source"] != "cached" || body["filename"] != "report.csv" {
+		t.Fatalf("cached by filename: %d %v", status, body)
+	}
+	code, data, _ = h.fetch(strings.TrimPrefix(body["download_url"].(string), "https://example.com"))
+	if code != http.StatusOK || data != "cached,data" {
+		t.Fatalf("cached by filename download: %d %q", code, data)
+	}
+
+	// A slightly mangled query string on a unique download link still resolves
+	// to this email's cached copy.
+	status, body = h.post("get_download_link", map[string]any{"s3_key": email, "url": reportLink + "&mangled=1"}, h.raw)
+	if status != http.StatusOK || body["source"] != "cached" || body["filename"] != "report.csv" {
+		t.Fatalf("cached by host+path fallback: %d %v", status, body)
+	}
+
 	status, body = h.post("get_download_link", map[string]any{"s3_key": email, "url": "https://live.vendor.example/export?format=csv"}, h.raw)
 	if status != http.StatusOK || body["source"] != "live" || body["download_url"] != "https://live.vendor.example/export?format=csv" {
 		t.Fatalf("live %d %v", status, body)

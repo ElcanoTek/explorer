@@ -186,40 +186,143 @@ type CachedObject struct {
 // FindCachedPayload resolves url (as given by get_email: the extracted
 // form, or its entity-decoded fetch form) to the archiver's cached payload
 // for the email at emailKey. The manifest is consulted first; without one
-// the hash contract (by-url/<sha256(url)>/) is tried directly. found is
-// false when url is not a link of this email; cached is false when it is
-// but no copy exists.
-func (in *Inbox) FindCachedPayload(ctx context.Context, emailKey, url string) (link DownloadLink, cached *CachedObject, found bool, err error) {
+// the hash contract (by-url/<sha256(url)>/) is tried directly. When an exact
+// string match misses (for example, an LLM slightly mangled a 1,500-character
+// presigned Amazon CL0 query string), it falls back to matching the unwrapped
+// URL or a unique unwrapped host+path among this email's own links. found is
+// false when url is not a link of this email; cached is nil when it is but
+// no copy exists.
+func (in *Inbox) FindCachedPayload(ctx context.Context, emailKey, rawURL string) (link DownloadLink, cached *CachedObject, found bool, err error) {
 	e, err := in.ReadAgentEmail(ctx, emailKey)
 	if err != nil {
 		return DownloadLink{}, nil, false, err
 	}
 	for _, l := range e.Links {
-		if l.URL != url && l.FetchURL != url {
-			continue
+		if l.URL == rawURL || l.FetchURL == rawURL {
+			return in.resolveEmailLink(ctx, l)
 		}
-		if l.HasCache && l.Cache.Cached() && strings.HasPrefix(l.Cache.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
-			name := l.Cache.Filename
-			if name == "" {
-				name = pathName(l.Cache.ArchiveKey)
-			}
-			return l.DownloadLink, &CachedObject{Key: l.Cache.ArchiveKey, Filename: name, Size: l.Cache.Size}, true, nil
-		}
-		obj, err := in.cachedByHash(ctx, l.URL)
-		return l.DownloadLink, obj, true, err
 	}
 	// A link the manifest names but the extraction here missed (a different
 	// MIME decoding): the manifest is the archiver's own record.
 	if e.Manifest != nil {
 		for _, ml := range e.Manifest.Links {
-			if ml.URL != url || !ml.Cached() || !strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
+			if ml.URL != rawURL || !ml.Cached() || !strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
 				continue
 			}
 			link := DownloadLink{URL: ml.URL, FetchURL: ml.URL, LinkText: ml.AnchorText}
 			return link, &CachedObject{Key: ml.ArchiveKey, Filename: pathName(ml.ArchiveKey), Size: ml.Size}, true, nil
 		}
 	}
+	// Fallback for long presigned / click-tracked URLs (e.g. Amazon Ads CL0
+	// wrapping S3 SigV4 URLs): match by unwrapped URL, or by unwrapped
+	// host+path when it uniquely identifies one link of this email.
+	wantUnwrapped := unwrapURL(cleanURL(rawURL))
+	if wantUnwrapped != "" {
+		for _, l := range e.Links {
+			if unwrapURL(cleanURL(l.URL)) == wantUnwrapped || unwrapURL(cleanURL(l.FetchURL)) == wantUnwrapped {
+				return in.resolveEmailLink(ctx, l)
+			}
+		}
+		if wantBase := urlHostPath(wantUnwrapped); wantBase != "" {
+			var match *EmailLink
+			ambiguous := false
+			for i := range e.Links {
+				l := &e.Links[i]
+				if urlHostPath(unwrapURL(cleanURL(l.URL))) == wantBase {
+					if match != nil {
+						ambiguous = true
+						break
+					}
+					match = l
+				}
+			}
+			if match != nil && !ambiguous {
+				return in.resolveEmailLink(ctx, *match)
+			}
+		}
+	}
 	return DownloadLink{}, nil, false, nil
+}
+
+// FindCachedPayloadByFilename resolves a download link of emailKey by its
+// extracted or archived filename (for example, "Report.csv" from
+// get_email's download_links). This lets callers fetch archived body links
+// without transcribing 1,500-character presigned URLs.
+func (in *Inbox) FindCachedPayloadByFilename(ctx context.Context, emailKey, filename string) (link DownloadLink, cached *CachedObject, found bool, err error) {
+	want := strings.TrimSpace(filename)
+	if want == "" {
+		return DownloadLink{}, nil, false, nil
+	}
+	e, err := in.ReadAgentEmail(ctx, emailKey)
+	if err != nil {
+		return DownloadLink{}, nil, false, err
+	}
+	matches := func(l EmailLink, ci bool) bool {
+		eq := func(a, b string) bool {
+			if a == "" {
+				return false
+			}
+			if ci {
+				return strings.EqualFold(a, b)
+			}
+			return a == b
+		}
+		if eq(l.Filename, want) {
+			return true
+		}
+		if l.HasCache {
+			if eq(l.Cache.Filename, want) || eq(pathName(l.Cache.ArchiveKey), want) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ci := range []bool{false, true} {
+		for _, l := range e.Links {
+			if matches(l, ci) {
+				return in.resolveEmailLink(ctx, l)
+			}
+		}
+		if e.Manifest != nil {
+			for _, ml := range e.Manifest.Links {
+				if !ml.Cached() || !strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
+					continue
+				}
+				name := pathName(ml.ArchiveKey)
+				if (!ci && name == want) || (ci && strings.EqualFold(name, want)) {
+					link := DownloadLink{URL: ml.URL, FetchURL: ml.URL, LinkText: ml.AnchorText, Filename: name}
+					return link, &CachedObject{Key: ml.ArchiveKey, Filename: name, Size: ml.Size}, true, nil
+				}
+			}
+		}
+	}
+	return DownloadLink{}, nil, false, nil
+}
+
+func (in *Inbox) resolveEmailLink(ctx context.Context, l EmailLink) (DownloadLink, *CachedObject, bool, error) {
+	if l.HasCache && l.Cache.Cached() && strings.HasPrefix(l.Cache.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
+		name := l.Cache.Filename
+		if name == "" {
+			name = pathName(l.Cache.ArchiveKey)
+		}
+		return l.DownloadLink, &CachedObject{Key: l.Cache.ArchiveKey, Filename: name, Size: l.Cache.Size}, true, nil
+	}
+	obj, err := in.cachedByHash(ctx, l.URL)
+	return l.DownloadLink, obj, true, err
+}
+
+// urlHostPath returns "host/path" (lowercased host, query and fragment
+// stripped) for an http(s) URL with a non-trivial path, or "" otherwise.
+func urlHostPath(raw string) string {
+	u := parsedURL(raw)
+	if u.Host == "" {
+		return ""
+	}
+	p := strings.TrimRight(u.EscapedPath(), "/")
+	if p == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host) + p
 }
 
 // cachedByHash lists by-url/<sha256(url)>/ for a payload.
