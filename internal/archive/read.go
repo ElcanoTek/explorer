@@ -225,15 +225,29 @@ func (in *Inbox) FindCachedPayload(ctx context.Context, emailKey, rawURL string)
 		}
 		if wantBase := urlHostPath(wantUnwrapped); wantBase != "" {
 			var match *EmailLink
+			seenURLs := make(map[string]bool)
 			ambiguous := false
 			for i := range e.Links {
 				l := &e.Links[i]
-				if urlHostPath(unwrapURL(cleanURL(l.URL))) == wantBase {
+				if urlHostPath(unwrapURL(cleanURL(l.URL))) == wantBase && !seenURLs[l.URL] {
+					seenURLs[l.URL] = true
 					if match != nil {
 						ambiguous = true
 						break
 					}
 					match = l
+				}
+			}
+			if !ambiguous && e.Manifest != nil {
+				for i := range e.Manifest.Links {
+					ml := &e.Manifest.Links[i]
+					if urlHostPath(unwrapURL(cleanURL(ml.URL))) == wantBase && !seenURLs[ml.URL] {
+						seenURLs[ml.URL] = true
+						if match != nil {
+							ambiguous = true
+							break
+						}
+					}
 				}
 			}
 			if match != nil && !ambiguous {
