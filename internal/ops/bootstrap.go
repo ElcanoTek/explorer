@@ -636,10 +636,12 @@ func setupCaddy(ctx context.Context, u *ui, r Runner, p Paths, a bootstrapAnswer
 	if plan.addImport {
 		text += "\n# Managed by Elcano service bootstraps — each service drops\n# its own site block at /etc/caddy/conf.d/<service>.caddy.\nimport conf.d/*.caddy\n"
 	}
-	// One global block per Caddyfile set: add the LE contact only when none
-	// is configured yet.
-	if a.leEmail != "" && !hasCaddyEmail(text) {
-		text = "{\n\temail " + a.leEmail + "\n}\n\n" + text
+	// One global block per Caddyfile set: merge the LE contact (only when
+	// none is configured yet) and the HTTP/1.1 + HTTP/2 servers option into
+	// it, creating it when the file has none.
+	text, warn := ensureCaddyGlobals(text, a.leEmail)
+	if warn != "" {
+		u.warnf("%s", warn)
 	}
 	if text != string(caddyText) {
 		if err := writeFileAtomic(p.Caddyfile, []byte(text), 0o644, 0, 0); err != nil {

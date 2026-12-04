@@ -338,6 +338,13 @@ func TestDoctorCaddyBinaryMissingFails(t *testing.T) {
 	if checks["caddy"].Status != "ok" || checks["tls-cert"].Status != "warn" {
 		t.Fatalf("%+v %+v", checks["caddy"], checks["tls-cert"])
 	}
+	if c := checks["caddy-protocols"]; c.Status != "warn" || !strings.Contains(c.Detail, "protocols h1 h2") {
+		t.Fatalf("caddy-protocols: %+v", c)
+	}
+	writeFile(t, fx.d.p.Caddyfile, "{\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\nimport conf.d/*.caddy\n", 0o644)
+	if c := fx.run(t)["caddy-protocols"]; c.Status != "ok" {
+		t.Fatalf("caddy-protocols: %+v", c)
+	}
 	fx.d.certExpiry = func(context.Context, string) (time.Time, error) { return time.Now().Add(10 * 24 * time.Hour), nil }
 	if c := fx.run(t)["tls-cert"]; c.Status != "warn" || !strings.Contains(c.Detail, "within 30 days") {
 		t.Fatalf("%+v", c)

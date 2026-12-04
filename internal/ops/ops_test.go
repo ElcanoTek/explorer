@@ -724,3 +724,52 @@ func TestBootstrapAWSKeyPromptExplainsAndRefusesTemporaryKeys(t *testing.T) {
 		t.Fatalf("long-lived: %v %+v", err, a.values)
 	}
 }
+
+func TestEnsureCaddyGlobalsServesNoHTTP3(t *testing.T) {
+	const servers = "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
+	fedora := "# The Caddyfile is an easy way to configure your Caddy web server.\n\n{\n\temail ops@elcanotek.com\n}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"
+	cases := []struct {
+		name, in, email, want string
+	}{
+		{"no global block, no email", "# comment\n\nimport conf.d/*.caddy\n", "",
+			"# comment\n\n{\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"no global block, email", "import conf.d/*.caddy\n", "ops@example.org",
+			"{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"email-only global block (live Fedora file)", fedora, "ops@elcanotek.com",
+			strings.Replace(fedora, "\temail ops@elcanotek.com\n}", "\temail ops@elcanotek.com\n"+servers+"}", 1)},
+		{"email added to an existing servers-only block", "{\n" + servers + "}\n\nimport conf.d/*.caddy\n", "ops@example.org",
+			"{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"protocols already set", "{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n", "", "{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n"},
+		{"empty file", "", "", "{\n" + servers + "}\n"},
+		{"comments only", "# hand-written\n", "", "# hand-written\n\n{\n" + servers + "}\n"},
+	}
+	for _, tc := range cases {
+		got, warn := ensureCaddyGlobals(tc.in, tc.email)
+		if got != tc.want || warn != "" {
+			t.Errorf("%s:\n got %q (warn %q)\nwant %q", tc.name, got, warn, tc.want)
+		}
+		again, _ := ensureCaddyGlobals(got, tc.email)
+		if again != got {
+			t.Errorf("%s: not idempotent:\n%q\n%q", tc.name, got, again)
+		}
+		if n := strings.Count(got, "\nservers {") + strings.Count(got, "\tservers {"); n != 1 {
+			t.Errorf("%s: %d servers options", tc.name, n)
+		}
+	}
+
+	// A bootstrap run without an email, then one with it, keeps one global block.
+	first, _ := ensureCaddyGlobals("import conf.d/*.caddy\n", "")
+	second, _ := ensureCaddyGlobals(first, "ops@example.org")
+	if want := "{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"; second != want {
+		t.Errorf("no-email then email:\n got %q\nwant %q", second, want)
+	}
+	if caddyServesHTTP3(second) || !caddyServesHTTP3(fedora) || !caddyServesHTTP3("{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n") {
+		t.Error("caddyServesHTTP3 misjudged a file")
+	}
+
+	// A servers option without protocols is not guessed at.
+	in := "{\n\tservers {\n\t\ttrusted_proxies static private_ranges\n\t}\n}\n"
+	if got, warn := ensureCaddyGlobals(in, ""); got != in || warn == "" {
+		t.Errorf("servers without protocols: got %q warn %q", got, warn)
+	}
+}

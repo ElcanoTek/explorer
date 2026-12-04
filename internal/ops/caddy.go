@@ -297,3 +297,124 @@ func caddySiteHost(caddyfile string) (string, string) {
 	}
 	return "", ""
 }
+
+// caddyServersOption limits every Caddy server to HTTP/1.1 and HTTP/2. Caddy
+// otherwise advertises HTTP/3 (Alt-Svc h3) on UDP 443, which bootstrap's
+// firewall (the firewalld https service: TCP 443) never opens, so every
+// browser tries QUIC, times out and falls back on each fresh visit.
+const caddyServersOption = "\tservers {\n\t\tprotocols h1 h2\n\t}"
+
+// caddyCode strips a Caddyfile line's comment (a '#' at the start or after
+// whitespace) and surrounding space.
+func caddyCode(line string) string {
+	for i := 0; i < len(line); i++ {
+		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = line[:i]
+			break
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// caddyGlobalBlock finds the global options block: the first code line is a
+// bare '{', closed by the matching '}' (brace depth). It returns the line
+// indexes of both, or ok=false when the file has no (terminated) block.
+func caddyGlobalBlock(lines []string) (open, end int, ok bool) {
+	open = -1
+	depth := 0
+	for i, line := range lines {
+		code := caddyCode(line)
+		if open < 0 {
+			if code == "" {
+				continue
+			}
+			if code != "{" {
+				return 0, 0, false
+			}
+			open = i
+		}
+		depth += strings.Count(code, "{") - strings.Count(code, "}")
+		if depth == 0 {
+			return open, i, true
+		}
+	}
+	return 0, 0, false
+}
+
+// caddyGlobalOption returns the code lines of the global block whose first
+// word is name (any nesting depth).
+func caddyGlobalOption(lines []string, name string) []string {
+	open, end, ok := caddyGlobalBlock(lines)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, line := range lines[open+1 : end] {
+		if f := strings.Fields(caddyCode(line)); len(f) > 0 && f[0] == name {
+			out = append(out, caddyCode(line))
+		}
+	}
+	return out
+}
+
+// caddyServesHTTP3 reports whether the Caddyfile leaves HTTP/3 on: no
+// `protocols` option in its global block, or one that lists h3.
+func caddyServesHTTP3(text string) bool {
+	protocols := caddyGlobalOption(strings.Split(text, "\n"), "protocols")
+	if len(protocols) == 0 {
+		return true
+	}
+	for _, p := range protocols {
+		if strings.Contains(p, "h3") {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureCaddyGlobals returns the main Caddyfile with one global options
+// block holding `email <email>` (when given and no email is set anywhere
+// yet) and the HTTP/1.1 + HTTP/2 servers option. It merges into an existing
+// global block (Caddy rejects a second one) and is idempotent. A block that
+// already sets protocols is left alone; one with a `servers` option but no
+// protocols is not guessed at, and warn says so.
+func ensureCaddyGlobals(text, email string) (out, warn string) {
+	addEmail := email != "" && !hasCaddyEmail(text)
+	lines := strings.Split(text, "\n")
+	open, end, ok := caddyGlobalBlock(lines)
+	if !ok {
+		var block []string
+		block = append(block, "{")
+		if addEmail {
+			block = append(block, "\temail "+email)
+		}
+		block = append(block, caddyServersOption, "}", "")
+		at := 0
+		for at < len(lines) && caddyCode(lines[at]) == "" {
+			at++
+		}
+		if at == len(lines) { // nothing but comments: put the block at the end
+			if head := strings.TrimRight(text, "\n"); head != "" {
+				return head + "\n\n" + strings.Join(block, "\n"), ""
+			}
+			return strings.Join(block, "\n"), ""
+		}
+		return strings.Join(append(append(append([]string{}, lines[:at]...), block...), lines[at:]...), "\n"), ""
+	}
+	var insert []string
+	switch {
+	case len(caddyGlobalOption(lines, "protocols")) > 0:
+	case len(caddyGlobalOption(lines, "servers")) > 0:
+		warn = "the Caddy global options block has a servers option without protocols; add `protocols h1 h2` to it by hand"
+	default:
+		insert = append(insert, caddyServersOption)
+	}
+	result := append([]string{}, lines[:open+1]...)
+	if addEmail {
+		result = append(result, "\temail "+email)
+	}
+	result = append(result, lines[open+1:end]...)
+	result = append(result, insert...)
+	result = append(result, lines[end:]...)
+	return strings.Join(result, "\n"), warn
+}
