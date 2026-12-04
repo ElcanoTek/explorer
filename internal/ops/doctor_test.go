@@ -345,6 +345,19 @@ func TestDoctorCaddyBinaryMissingFails(t *testing.T) {
 	if c := fx.run(t)["caddy-protocols"]; c.Status != "ok" {
 		t.Fatalf("caddy-protocols: %+v", c)
 	}
+	// A global block imported by the Caddyfile's first directive is judged
+	// (and named) in place of the main file.
+	globals := filepath.Join(filepath.Dir(fx.d.p.Caddyfile), "globals.caddy")
+	writeFile(t, globals, "{\n\temail ops@example.org\n}\n", 0o644)
+	writeFile(t, fx.d.p.Caddyfile, "import globals.caddy\nimport conf.d/*.caddy\n", 0o644)
+	if c := fx.run(t)["caddy-protocols"]; c.Status != "warn" || !strings.Contains(c.Detail, globals) {
+		t.Fatalf("caddy-protocols (imported, no protocols): %+v", c)
+	}
+	writeFile(t, globals, "{\n\temail ops@example.org\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n", 0o644)
+	if c := fx.run(t)["caddy-protocols"]; c.Status != "ok" {
+		t.Fatalf("caddy-protocols (imported): %+v", c)
+	}
+	writeFile(t, fx.d.p.Caddyfile, "{\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\nimport conf.d/*.caddy\n", 0o644)
 	fx.d.certExpiry = func(context.Context, string) (time.Time, error) { return time.Now().Add(10 * 24 * time.Hour), nil }
 	if c := fx.run(t)["tls-cert"]; c.Status != "warn" || !strings.Contains(c.Detail, "within 30 days") {
 		t.Fatalf("%+v", c)

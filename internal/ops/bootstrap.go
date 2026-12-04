@@ -639,7 +639,7 @@ func setupCaddy(ctx context.Context, u *ui, r Runner, p Paths, a bootstrapAnswer
 	// One global block per Caddyfile set: merge the LE contact (only when
 	// none is configured yet) and the HTTP/1.1 + HTTP/2 servers option into
 	// it, creating it when the file has none.
-	text, warn := ensureCaddyGlobals(text, a.leEmail)
+	text, warn := ensureCaddyGlobals(filepath.Dir(p.Caddyfile), text, a.leEmail)
 	if warn != "" {
 		u.warnf("%s", warn)
 	}
