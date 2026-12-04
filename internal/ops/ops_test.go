@@ -724,3 +724,110 @@ func TestBootstrapAWSKeyPromptExplainsAndRefusesTemporaryKeys(t *testing.T) {
 		t.Fatalf("long-lived: %v %+v", err, a.values)
 	}
 }
+
+func TestEnsureCaddyGlobalsServesNoHTTP3(t *testing.T) {
+	const servers = "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
+	fedora := "# The Caddyfile is an easy way to configure your Caddy web server.\n\n{\n\temail ops@elcanotek.com\n}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"
+	cases := []struct {
+		name, in, email, want string
+	}{
+		{"no global block, no email", "# comment\n\nimport conf.d/*.caddy\n", "",
+			"# comment\n\n{\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"no global block, email", "import conf.d/*.caddy\n", "ops@example.org",
+			"{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"email-only global block (live Fedora file)", fedora, "ops@elcanotek.com",
+			strings.Replace(fedora, "\temail ops@elcanotek.com\n}", "\temail ops@elcanotek.com\n"+servers+"}", 1)},
+		{"email added to an existing servers-only block", "{\n" + servers + "}\n\nimport conf.d/*.caddy\n", "ops@example.org",
+			"{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"},
+		{"protocols already set", "{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n", "", "{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n"},
+		{"empty file", "", "", "{\n" + servers + "}\n"},
+		{"comments only", "# hand-written\n", "", "# hand-written\n\n{\n" + servers + "}\n"},
+	}
+	for _, tc := range cases {
+		got, warn := ensureCaddyGlobals(t.TempDir(), tc.in, tc.email)
+		if got != tc.want || warn != "" {
+			t.Errorf("%s:\n got %q (warn %q)\nwant %q", tc.name, got, warn, tc.want)
+		}
+		again, _ := ensureCaddyGlobals(t.TempDir(), got, tc.email)
+		if again != got {
+			t.Errorf("%s: not idempotent:\n%q\n%q", tc.name, got, again)
+		}
+		if n := strings.Count(got, "\nservers {") + strings.Count(got, "\tservers {"); n != 1 {
+			t.Errorf("%s: %d servers options", tc.name, n)
+		}
+	}
+
+	// A bootstrap run without an email, then one with it, keeps one global block.
+	first, _ := ensureCaddyGlobals(t.TempDir(), "import conf.d/*.caddy\n", "")
+	second, _ := ensureCaddyGlobals(t.TempDir(), first, "ops@example.org")
+	if want := "{\n\temail ops@example.org\n" + servers + "}\n\nimport conf.d/*.caddy\n"; second != want {
+		t.Errorf("no-email then email:\n got %q\nwant %q", second, want)
+	}
+	if caddyServesHTTP3(second) || !caddyServesHTTP3(fedora) || !caddyServesHTTP3("{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n") {
+		t.Error("caddyServesHTTP3 misjudged a file")
+	}
+
+	// A servers option without protocols, or with protocols for one listener
+	// only, is not guessed at.
+	for _, in := range []string{
+		"{\n\tservers {\n\t\ttrusted_proxies static private_ranges\n\t}\n}\n",
+		"{\n\tservers :80 {\n\t\tprotocols h1 h2c\n\t}\n}\n\nexplorer.example.org {\n}\n",
+	} {
+		if got, warn := ensureCaddyGlobals(t.TempDir(), in, ""); got != in || warn == "" {
+			t.Errorf("hand-written servers option: got %q warn %q", got, warn)
+		}
+	}
+}
+
+// servers options apply per listener address: only an unscoped block covers
+// the HTTPS listener, and h3 listed for any listener keeps HTTP/3 on there.
+func TestCaddyServesHTTP3PerListener(t *testing.T) {
+	for in, want := range map[string]bool{
+		"{\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n":                                                      false,
+		"{\n\tservers :80 {\n\t\tprotocols h1 h2c\n\t}\n}\nexplorer.example.org {\n}\n":                      true,
+		"{\n\tservers :443 {\n\t\tprotocols h1 h2 h3\n\t}\n\tservers :8443 {\n\t\tprotocols h1 h2\n\t}\n}\n": true,
+		"{\n\tservers {\n\t\tprotocols h1 h2\n\t}\n\tservers :8443 {\n\t\tprotocols h1\n\t}\n}\n":            false,
+		"{\n\tlog {\n\t\tprotocols h1 h2\n\t}\n}\n":                                                          true,
+		"{ # globals\n\tservers { # all\n\t\tprotocols h1 h2\n\t}\n}\n":                                      false,
+	} {
+		if got := caddyServesHTTP3(in); got != want {
+			t.Errorf("%q: caddyServesHTTP3 = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// A Caddyfile whose first directive imports a file holding the global block
+// (Caddy expands imports before parsing) is left unchanged: prepending a
+// block of its own would make two. An import of site blocks is not that.
+func TestEnsureCaddyGlobalsImportedGlobalBlock(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "globals.caddy"), "# shared\n{\n\temail ops@example.org\n}\n")
+	if err := os.MkdirAll(filepath.Join(dir, "conf.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "conf.d", "explorer.caddy"), "explorer.example.org {\n}\n")
+
+	in := "import globals.caddy\nimport conf.d/*.caddy\n"
+	for _, email := range []string{"", "other@example.org"} {
+		got, warn := ensureCaddyGlobals(dir, in, email)
+		if got != in || !strings.Contains(warn, filepath.Join(dir, "globals.caddy")) {
+			t.Errorf("email %q: imported global block not respected: got %q warn %q", email, got, warn)
+		}
+	}
+	if got := caddyImportedGlobal(dir, in); got != filepath.Join(dir, "globals.caddy") {
+		t.Errorf("caddyImportedGlobal = %q", got)
+	}
+
+	// voice-style file: the first import holds sites, so the block is added.
+	in = "import conf.d/*.caddy\n"
+	if got, warn := ensureCaddyGlobals(dir, in, ""); warn != "" || !strings.HasPrefix(got, "{\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n") {
+		t.Errorf("site import: got %q warn %q", got, warn)
+	}
+}
+
+func writeTestFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

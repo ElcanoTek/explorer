@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ElcanoTek/explorer/deploy"
@@ -296,4 +297,188 @@ func caddySiteHost(caddyfile string) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// caddyServersOption limits every Caddy server to HTTP/1.1 and HTTP/2. Caddy
+// otherwise advertises HTTP/3 (Alt-Svc h3) on UDP 443, which bootstrap's
+// firewall (the firewalld https service: TCP 443) never opens, so every
+// browser tries QUIC, times out and falls back on each fresh visit.
+const caddyServersOption = "\tservers {\n\t\tprotocols h1 h2\n\t}"
+
+// caddyCode strips a Caddyfile line's comment (a '#' at the start or after
+// whitespace) and surrounding space.
+func caddyCode(line string) string {
+	for i := 0; i < len(line); i++ {
+		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = line[:i]
+			break
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// caddyGlobalBlock finds the global options block: the first code line is a
+// bare '{', closed by the matching '}' (brace depth). It returns the line
+// indexes of both, or ok=false when the file has no (terminated) block.
+func caddyGlobalBlock(lines []string) (open, end int, ok bool) {
+	open = -1
+	depth := 0
+	for i, line := range lines {
+		code := caddyCode(line)
+		if open < 0 {
+			if code == "" {
+				continue
+			}
+			if code != "{" {
+				return 0, 0, false
+			}
+			open = i
+		}
+		depth += strings.Count(code, "{") - strings.Count(code, "}")
+		if depth == 0 {
+			return open, i, true
+		}
+	}
+	return 0, 0, false
+}
+
+// caddyServerProtocols reads the `protocols` of the global block's `servers`
+// options. A `servers` option applies to the listener address it names, or
+// to every server when it names none, so all is the protocols of an unscoped
+// block (empty when none sets them) and h3 is whether any block, scoped or
+// not, lists h3. servers is whether there is any `servers` option at all.
+func caddyServerProtocols(lines []string) (servers bool, all string, h3 bool) {
+	open, end, ok := caddyGlobalBlock(lines)
+	if !ok {
+		return false, "", false
+	}
+	depth, inServers, scoped := 1, false, false
+	for _, line := range lines[open+1 : end] {
+		code := caddyCode(line)
+		f := strings.Fields(code)
+		if depth == 1 && len(f) > 0 {
+			inServers = f[0] == "servers"
+			scoped = inServers && len(f) > 1 && f[1] != "{"
+			servers = servers || inServers
+		}
+		if inServers && depth == 2 && len(f) > 0 && f[0] == "protocols" {
+			if slices.Contains(f[1:], "h3") {
+				h3 = true
+			}
+			if !scoped {
+				all = strings.Join(f[1:], " ")
+			}
+		}
+		depth += strings.Count(code, "{") - strings.Count(code, "}")
+	}
+	return servers, all, h3
+}
+
+// caddyServesHTTP3 reports whether the Caddyfile leaves HTTP/3 on for some
+// server: unless a `servers` option with no listener address limits the
+// protocols of every server, the HTTPS listener keeps Caddy's default
+// (h1 h2 h3), and any `servers` block that lists h3 turns it on there.
+func caddyServesHTTP3(text string) bool {
+	_, all, h3 := caddyServerProtocols(strings.Split(text, "\n"))
+	return h3 || all == ""
+}
+
+// caddyImportedGlobal returns the file a Caddyfile without a global block of
+// its own takes one from: Caddy expands imports in place before parsing, so
+// when the first directive is `import <pattern>` and the first imported file
+// with any directives opens with a bare `{`, that block is the file set's
+// global options. Relative patterns resolve against dir (the main
+// Caddyfile's directory). "" when there is no such import.
+func caddyImportedGlobal(dir, text string) string {
+	lines := strings.Split(text, "\n")
+	if _, _, ok := caddyGlobalBlock(lines); ok {
+		return ""
+	}
+	for _, line := range lines {
+		f := strings.Fields(caddyCode(line))
+		if len(f) == 0 {
+			continue
+		}
+		if f[0] != "import" || len(f) < 2 {
+			return ""
+		}
+		pattern := strings.Trim(f[1], `"'`)
+		if !filepath.IsAbs(pattern) {
+			pattern = filepath.Join(dir, pattern)
+		}
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return ""
+		}
+		for _, m := range matches {
+			raw, err := os.ReadFile(m) //nolint:gosec // G304: a path the root-owned Caddyfile imports.
+			if err != nil {
+				continue
+			}
+			for _, l := range strings.Split(string(raw), "\n") {
+				if code := caddyCode(l); code != "" {
+					if code == "{" {
+						return m
+					}
+					return ""
+				}
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+// ensureCaddyGlobals returns the main Caddyfile with one global options
+// block holding `email <email>` (when given and no email is set anywhere
+// yet) and the HTTP/1.1 + HTTP/2 servers option. It merges into an existing
+// global block (Caddy rejects a second one) and is idempotent. A block that
+// already sets protocols is left alone; one with a `servers` option but no
+// protocols, or only listener-scoped ones, is not guessed at, and warn says
+// so. dir is the main Caddyfile's directory: when the global block comes
+// from a file the Caddyfile imports first, nothing is changed (a second
+// block would make the set invalid) and warn names that file.
+func ensureCaddyGlobals(dir, text, email string) (out, warn string) {
+	if imported := caddyImportedGlobal(dir, text); imported != "" {
+		return text, "the Caddy global options block comes from " + imported + "; add `servers { protocols h1 h2 }` (and the ACME email) there by hand"
+	}
+	addEmail := email != "" && !hasCaddyEmail(text)
+	lines := strings.Split(text, "\n")
+	open, end, ok := caddyGlobalBlock(lines)
+	if !ok {
+		var block []string
+		block = append(block, "{")
+		if addEmail {
+			block = append(block, "\temail "+email)
+		}
+		block = append(block, caddyServersOption, "}", "")
+		at := 0
+		for at < len(lines) && caddyCode(lines[at]) == "" {
+			at++
+		}
+		if at == len(lines) { // nothing but comments: put the block at the end
+			if head := strings.TrimRight(text, "\n"); head != "" {
+				return head + "\n\n" + strings.Join(block, "\n"), ""
+			}
+			return strings.Join(block, "\n"), ""
+		}
+		return strings.Join(append(append(append([]string{}, lines[:at]...), block...), lines[at:]...), "\n"), ""
+	}
+	var insert []string
+	servers, all, _ := caddyServerProtocols(lines)
+	switch {
+	case all != "":
+	case servers:
+		warn = "the Caddy global options block has a servers option that does not set protocols for every server; add `protocols h1 h2` to it by hand"
+	default:
+		insert = append(insert, caddyServersOption)
+	}
+	result := append([]string{}, lines[:open+1]...)
+	if addEmail {
+		result = append(result, "\temail "+email)
+	}
+	result = append(result, lines[open+1:end]...)
+	result = append(result, insert...)
+	result = append(result, lines[end:]...)
+	return strings.Join(result, "\n"), warn
 }

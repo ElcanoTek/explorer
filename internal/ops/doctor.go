@@ -456,6 +456,18 @@ func (d *doctor) checkCaddy(ctx context.Context) {
 		"caddy.service active", "Inspect journalctl -u caddy", false)
 	d.add("caddy-config", d.run(ctx, Cmd{Name: "caddy", Args: []string{"validate", "--config", d.p.Caddyfile, "--adapter", "caddyfile"}, Timeout: 30 * time.Second}).Code == 0,
 		d.p.Caddyfile+" validates", "Caddy configuration invalid — run: caddy validate --config "+d.p.Caddyfile+" --adapter caddyfile", false)
+	// Bootstrap opens only TCP 443, so Caddy must not advertise HTTP/3.
+	if raw, err := os.ReadFile(d.p.Caddyfile); err == nil {
+		// The global block may come from a file the Caddyfile imports first.
+		global, text := d.p.Caddyfile, string(raw)
+		if imported := caddyImportedGlobal(filepath.Dir(d.p.Caddyfile), text); imported != "" {
+			if b, err := os.ReadFile(imported); err == nil { //nolint:gosec // G304: imported by the root-owned Caddyfile.
+				global, text = imported, string(b)
+			}
+		}
+		d.add("caddy-protocols", !caddyServesHTTP3(text), "Caddy serves HTTP/1.1 and HTTP/2 only",
+			"Caddy advertises HTTP/3 but the firewall opens only TCP 443 — add `servers { protocols h1 h2 }` to the global options block of "+global+" (or rerun bootstrap), then explorer tls reload", true)
+	}
 	if host == "" {
 		return
 	}

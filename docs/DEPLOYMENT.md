@@ -469,9 +469,25 @@ it, and `explorer doctor` warns if it is still installed.
 
 Answer the hostname prompt and bootstrap will `dnf install caddy`, render
 `deploy/explorer.caddy` with your hostname into a directory already imported
-by `/etc/caddy/Caddyfile` (or add `import conf.d/*.caddy` when none exists), add a
-global `{ email ... }` block for Let's Encrypt if you supplied one, open
+by `/etc/caddy/Caddyfile` (or add `import conf.d/*.caddy` when none exists), add
+`email ...` for Let's Encrypt (if you supplied one) and `servers { protocols h1 h2 }`
+to the Caddyfile's one global options block (creating it when there is none), open
 80/443 in `firewalld` when it is active, and reload Caddy.
+
+HTTP/3 is off on purpose: firewalld's `https` service opens only TCP 443, so
+an HTTP/3 advertisement (`Alt-Svc: h3`) would make every browser try QUIC on
+UDP 443, time out and fall back. `explorer doctor` warns (`caddy-protocols`)
+when the global block does not limit protocols to `h1 h2`; on an older box add
+the option by hand and run `explorer tls reload`:
+
+```caddyfile
+{
+	email ops@example.com
+	servers {
+		protocols h1 h2
+	}
+}
+```
 
 The rendered site block reverse-proxies to `127.0.0.1:8080` and sets HSTS,
 `X-Content-Type-Options`, `X-Frame-Options: DENY` and `Referrer-Policy`.
