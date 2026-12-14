@@ -85,6 +85,9 @@ func TestCompleteDeploymentsAreAccepted(t *testing.T) {
 		"whole bucket, said so": with(elcanoEnv(dir), "EMAIL_S3_PREFIX", "", "EMAIL_S3_DATE_PREFIX_FORMAT", "",
 			"EMAIL_S3_ALLOW_WHOLE_BUCKET", "1"),
 		"dotted bucket": with(elcanoEnv(dir), "EMAIL_S3_BUCKET", "mail.archive.example"),
+		// The Python service's old default is a real bucket somewhere:
+		// set explicitly, it is a deployment's own choice, not an example.
+		"old python default, set explicitly": with(elcanoEnv(dir), "EMAIL_S3_BUCKET", "victoria-email-inbox"),
 	} {
 		if err := validate(t, env); err != nil {
 			t.Errorf("%s: refused: %v", name, err)
@@ -108,13 +111,13 @@ func TestUnsafeOrIncompleteDeploymentsAreRefused(t *testing.T) {
 		"blank auth mode":     {with(elcano, "EXPLORER_AUTH_MODE", " "), "EXPLORER_AUTH_MODE must be"},
 
 		// Bucket and key scope.
-		"no bucket":             {with(elcano, "EMAIL_S3_BUCKET", "<unset>"), "EMAIL_S3_BUCKET is not set"},
-		"blank bucket":          {with(elcano, "EMAIL_S3_BUCKET", ""), "EMAIL_S3_BUCKET is not set"},
-		"python default bucket": {with(elcano, "EMAIL_S3_BUCKET", "victoria-email-inbox"), "EMAIL_S3_BUCKET is still an example value"},
-		"example bucket":        {with(elcano, "EMAIL_S3_BUCKET", "my-email-archive"), "EMAIL_S3_BUCKET is still an example value"},
-		"bucket as a URL":       {with(elcano, "EMAIL_S3_BUCKET", "s3://acme-mail"), "EMAIL_S3_BUCKET is not a valid S3 bucket name"},
-		"bucket in capitals":    {with(elcano, "EMAIL_S3_BUCKET", "Acme-Mail"), "EMAIL_S3_BUCKET is not a valid S3 bucket name"},
-		"empty prefix":          {with(elcano, "EMAIL_S3_PREFIX", ""), "EMAIL_S3_PREFIX is empty"},
+		"no bucket":           {with(elcano, "EMAIL_S3_BUCKET", "<unset>"), "EMAIL_S3_BUCKET is not set"},
+		"blank bucket":        {with(elcano, "EMAIL_S3_BUCKET", ""), "EMAIL_S3_BUCKET is not set"},
+		"example bucket":      {with(elcano, "EMAIL_S3_BUCKET", "my-email-archive"), "EMAIL_S3_BUCKET is still an example value"},
+		"example in capitals": {with(elcano, "EMAIL_S3_BUCKET", "My-Email-Archive"), "EMAIL_S3_BUCKET is still an example value"},
+		"bucket as a URL":     {with(elcano, "EMAIL_S3_BUCKET", "s3://acme-mail"), "EMAIL_S3_BUCKET is not a valid S3 bucket name"},
+		"bucket in capitals":  {with(elcano, "EMAIL_S3_BUCKET", "Acme-Mail"), "EMAIL_S3_BUCKET is not a valid S3 bucket name"},
+		"empty prefix":        {with(elcano, "EMAIL_S3_PREFIX", ""), "EMAIL_S3_PREFIX is empty"},
 		"empty prefix and format": {with(elcano, "EMAIL_S3_PREFIX", "", "EMAIL_S3_DATE_PREFIX_FORMAT", ""),
 			"EMAIL_S3_PREFIX is empty"},
 		"rootless date format": {with(elcano, "EMAIL_S3_DATE_PREFIX_FORMAT", "%Y/%m/%d/"), "EMAIL_S3_DATE_PREFIX_FORMAT must start with a literal prefix"},

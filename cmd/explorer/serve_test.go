@@ -65,7 +65,7 @@ func TestServeRefusesUnsafeConfiguration(t *testing.T) {
 	}
 	for name, tc := range map[string]struct{ extra, want string }{
 		"no bucket":              {"EMAIL_S3_BUCKET=\n", "EMAIL_S3_BUCKET is not set"},
-		"python default bucket":  {"EMAIL_S3_BUCKET=victoria-email-inbox\n", "EMAIL_S3_BUCKET is still an example value"},
+		"example bucket":         {"EMAIL_S3_BUCKET=my-email-archive\n", "EMAIL_S3_BUCKET is still an example value"},
 		"default session secret": {"EXPLORER_SESSION_SECRET=explorer-dev-session-secret\n", "EXPLORER_SESSION_SECRET is a placeholder"},
 		"blank session secret":   {"EXPLORER_SESSION_SECRET=\n", "EXPLORER_SESSION_SECRET is not set"},
 		"empty prefix":           {"EMAIL_S3_PREFIX=\n", "EMAIL_S3_PREFIX is empty"},

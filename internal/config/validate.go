@@ -28,15 +28,19 @@ const ExitConfig = 78
 // outside development mode (`openssl rand -hex 32` is 64).
 const MinSessionSecretBytes = 32
 
-// placeholderBuckets are bucket names that only ever came from an example
-// or an old built-in default, never from a deployment's own configuration.
+// placeholderBuckets are bucket names that only ever came from an example,
+// never from a deployment's own configuration.
+//
+// The Python service's old built-in default is deliberately not listed: it
+// is also the real, explicitly configured bucket of a production deployment,
+// and a bucket cannot be renamed. This service has no built-in default, so
+// an unset EMAIL_S3_BUCKET is still refused as "not set".
 var placeholderBuckets = map[string]bool{
-	"victoria-email-inbox": true, // the Python service's built-in default
-	"my-email-archive":     true, // .env.example and the docs
-	"your-bucket":          true,
-	"your-bucket-name":     true,
-	"example-bucket":       true,
-	"changeme":             true,
+	"my-email-archive": true, // .env.example and the docs
+	"your-bucket":      true,
+	"your-bucket-name": true,
+	"example-bucket":   true,
+	"changeme":         true,
 }
 
 // placeholderSecrets are session secrets copied from documentation.

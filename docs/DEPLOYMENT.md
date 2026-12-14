@@ -372,7 +372,7 @@ has been verified and your retention policy allows its secure disposal.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding SES-written MIME objects. Empty, an example value (`my-email-archive`, `victoria-email-inbox`) or not a bucket name ⇒ the service refuses to start. |
+| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding SES-written MIME objects. Empty, an example value (such as `my-email-archive`) or not a bucket name ⇒ the service refuses to start. |
 | `EMAIL_S3_PREFIX` | no | `emails/` | Archive prefix. Also a security boundary: `is_allowed_s3_key` refuses any key not under it (or under the literal head of the date format). Keep the trailing slash. Empty ⇒ the service refuses to start, because the boundary would be the whole bucket. |
 | `EMAIL_S3_ALLOW_WHOLE_BUCKET` | no | `0` | Set to `1` only when the mail really is at the bucket root: it says an empty `EMAIL_S3_PREFIX` is intended. |
 | `EMAIL_S3_DATE_PREFIX_FORMAT` | no | `emails/%Y/%m/%d/` | `strftime` pattern expanded to one prefix per day of the requested range. Must be a *key prefix* — normally starts with `EMAIL_S3_PREFIX` and ends with `/`. Empty string disables per-day scanning and lists the whole prefix on every search. |
