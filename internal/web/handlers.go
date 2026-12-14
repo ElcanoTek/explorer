@@ -186,6 +186,15 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request, message string
 	})
 }
 
+// tooLarge answers 413 for a message or attachment over its size limit, and
+// logs which limit was hit (never the key or the file name).
+func (s *Server) tooLarge(w http.ResponseWriter, r *http.Request, which, heading, message string) {
+	slog.Warn("request refused", "limit", which, "path", r.URL.Path)
+	s.render(w, r, http.StatusRequestEntityTooLarge, "auth_error", messagePage{
+		Heading: heading, Message: message, ActionURL: "/", ActionLabel: "Back to Inbox",
+	})
+}
+
 func (s *Server) handleEmail(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Query().Get("s3_key")
 	if !s.isAllowedS3Key(key) {
@@ -193,6 +202,11 @@ func (s *Server) handleEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, err := s.inbox.GetEmail(r.Context(), key)
+	if errors.Is(err, archive.ErrTooLarge) {
+		s.tooLarge(w, r, "message_bytes", "Message too large",
+			"This message is larger than Explorer will open. Ask an administrator if you need it.")
+		return
+	}
 	if err != nil {
 		slog.Warn("open email", "err", err)
 		s.notFound(w, r, "This message could not be read from the archive.")
@@ -218,6 +232,16 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	att, err := s.inbox.Attachment(r.Context(), key, filename)
+	switch {
+	case errors.Is(err, archive.ErrTooLarge):
+		s.tooLarge(w, r, "message_bytes", "Message too large",
+			"The message this attachment belongs to is larger than Explorer will open. Ask an administrator if you need it.")
+		return
+	case errors.Is(err, archive.ErrAttachmentTooLarge):
+		s.tooLarge(w, r, "attachment_bytes", "Attachment too large",
+			"This attachment is larger than Explorer will serve. Ask an administrator if you need it.")
+		return
+	}
 	if err != nil {
 		if !errors.Is(err, archive.ErrNotFound) {
 			slog.Warn("download attachment", "err", err)

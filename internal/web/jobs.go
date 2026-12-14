@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ElcanoTek/explorer/internal/archive"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 // Long searches run in the background so a page can poll them, show an
@@ -68,10 +69,15 @@ type jobStore struct {
 	jobs    map[string]*searchJob
 	cursors map[string]*viewCursor
 	now     func() time.Time
+	// searches bounds how many jobs run at once (shared with the API);
+	// perUser is one person's share of it.
+	searches *limit.Searches
+	perUser  int
 }
 
-func newJobStore(now func() time.Time) *jobStore {
-	return &jobStore{jobs: map[string]*searchJob{}, cursors: map[string]*viewCursor{}, now: now}
+func newJobStore(now func() time.Time, searches *limit.Searches, perUser int) *jobStore {
+	return &jobStore{jobs: map[string]*searchJob{}, cursors: map[string]*viewCursor{}, now: now,
+		searches: searches, perUser: perUser}
 }
 
 func newID() string {
@@ -100,21 +106,43 @@ func (s *jobStore) prune() {
 }
 
 // start registers a job and runs fn in the background with a context that
-// ends on Cancel or after maxRuntime.
-func (s *jobStore) start(signature, owner string, maxRuntime time.Duration,
+// ends on Cancel or after maxRuntime. owner is the browser session the job
+// belongs to; caller is who it counts against (the signed-in person, so
+// opening a second browser does not double their share).
+//
+// The same search already running for owner is not started twice: its id
+// comes back instead. A search over the caller's or the service's limit is
+// refused with limit.ErrCallerBusy / limit.ErrServerBusy before any
+// goroutine or S3 call exists; nothing is queued.
+func (s *jobStore) start(signature, owner, caller string, maxRuntime time.Duration,
 	fn func(ctx context.Context) ([]archive.Row, int, error),
-) string {
+) (string, error) {
+	now := s.now()
+	s.mu.Lock()
+	for id, j := range s.jobs {
+		if j.Status == jobRunning && j.OwnerID == owner && j.Signature == signature && j.expiresAt.After(now) {
+			j.expiresAt = now.Add(searchJobTTL)
+			s.mu.Unlock()
+			return id, nil
+		}
+	}
+	release, err := s.searches.Acquire(caller, s.perUser)
+	if err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
 	id := newID()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	ctx, stopTimer := context.WithTimeoutCause(ctx, maxRuntime, errTimeout)
-	now := s.now()
-	s.mu.Lock()
 	s.jobs[id] = &searchJob{
 		Signature: signature, OwnerID: owner, Status: jobRunning,
 		StartedAt: now, expiresAt: now.Add(searchJobTTL), cancel: cancel,
 	}
 	s.mu.Unlock()
 	go func() {
+		// The slot is held until the scan has really stopped, so a cancelled
+		// job that is still winding down keeps counting.
+		defer release()
 		defer stopTimer()
 		defer cancel(nil)
 		rows, scanned, err := fn(ctx)
@@ -144,7 +172,7 @@ func (s *jobStore) start(signature, owner string, maxRuntime time.Duration,
 		}
 		j.cancel = nil
 	}()
-	return id
+	return id, nil
 }
 
 // load returns a snapshot of the job when it exists, is live, matches the

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ElcanoTek/explorer/internal/archive"
 	"github.com/ElcanoTek/explorer/internal/config"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 func d(s string) day {
@@ -122,7 +123,7 @@ func TestSafeLocalPath(t *testing.T) {
 }
 
 func TestViewCursorRequiresSignatureAndOwner(t *testing.T) {
-	jobs := newJobStore(time.Now)
+	jobs := newJobStore(time.Now, limit.New(8), 2)
 	state := &archive.CursorState{PrefixIndex: 1}
 	id := jobs.stashCursor(state, "sig-a", "owner-1")
 	if jobs.loadCursor(id, "sig-a", "owner-1") != state {

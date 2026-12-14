@@ -32,6 +32,7 @@ import (
 	"github.com/ElcanoTek/explorer/internal/apitoken"
 	"github.com/ElcanoTek/explorer/internal/archive"
 	"github.com/ElcanoTek/explorer/internal/config"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 // Body is a JSON response body.
@@ -90,6 +91,7 @@ type API struct {
 	tokens   *apitoken.Store
 	log      *slog.Logger
 	now      func() time.Time
+	searches *limit.Searches
 }
 
 // Deps are what the API needs from the running service.
@@ -99,6 +101,9 @@ type Deps struct {
 	Outbox   *archive.Outbox
 	Settings config.Settings
 	Tokens   *apitoken.Store
+	// Searches bounds how many search operations run at once, shared with
+	// the web UI's background searches. Nil means unbounded (tests).
+	Searches *limit.Searches
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 	// Now is the clock (default time.Now).
@@ -107,7 +112,7 @@ type Deps struct {
 
 // New returns the API over deps.
 func New(d Deps) *API {
-	a := &API{inbox: d.Inbox, outbox: d.Outbox, settings: d.Settings, tokens: d.Tokens, log: d.Logger, now: d.Now}
+	a := &API{inbox: d.Inbox, outbox: d.Outbox, settings: d.Settings, tokens: d.Tokens, log: d.Logger, now: d.Now, searches: d.Searches}
 	if a.log == nil {
 		a.log = slog.Default()
 	}

@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ElcanoTek/explorer/internal/apitoken"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 // MaxBodyBytes caps one request: arguments are a handful of short strings.
@@ -106,6 +108,25 @@ func (a *API) Call(r *http.Request, token *apitoken.Token, op *Operation, args m
 	if err := op.CheckArgNames(args); err != nil {
 		return nil, err
 	}
+	if a.searches != nil && op.Scope == apitoken.ScopeSearch {
+		// Search operations scan S3; they share the service's concurrency
+		// limit with the web UI. Reads of one message do not.
+		release, err := a.searches.Acquire("token:"+strconv.FormatInt(token.ID, 10), a.settings.MaxAPISearchesPerToken)
+		if err != nil {
+			scope := "server"
+			if errors.Is(err, limit.ErrCallerBusy) {
+				scope = "token"
+			}
+			a.log.Warn("search refused", "limit", "concurrent_searches", "scope", scope, "op", op.Name,
+				"active", a.searches.Active())
+			e := apiErr(http.StatusTooManyRequests, "busy",
+				"Explorer is running as many searches as it allows right now (limit: %s). "+
+					"Do not treat this as 'no matching email'; wait a few seconds and retry.", scope)
+			e.Retryable = true
+			return nil, e
+		}
+		defer release()
+	}
 	return op.Run(a, r, token, args)
 }
 
@@ -128,8 +149,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (a *API) WriteError(w http.ResponseWriter, err error) {
 	var e *Error
 	if errors.As(err, &e) {
-		if e.Status == http.StatusUnauthorized {
+		switch e.Status {
+		case http.StatusUnauthorized:
 			w.Header().Set("WWW-Authenticate", `Bearer realm="explorer"`)
+		case http.StatusTooManyRequests:
+			w.Header().Set("Retry-After", "5")
 		}
 		writeJSON(w, e.Status, e.Body())
 		return

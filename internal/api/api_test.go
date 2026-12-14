@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/ElcanoTek/explorer/internal/apitoken"
 	"github.com/ElcanoTek/explorer/internal/archive"
 	"github.com/ElcanoTek/explorer/internal/config"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 const passAuth = "amazonses.com; dmarc=pass header.from=vendor.example"
@@ -34,11 +36,13 @@ type fakeStore struct {
 	objects    map[string][]byte
 	modified   map[string]time.Time
 	failPrefix string
+	lists      int
 }
 
 func (f *fakeStore) List(_ context.Context, prefix, _ string, _ int32) (archive.ListPage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists++
 	if f.failPrefix != "" && prefix == f.failPrefix {
 		return archive.ListPage{}, &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
 	}
@@ -290,5 +294,53 @@ func TestOperationListing(t *testing.T) {
 	status, _ := h.post("nope", map[string]any{}, h.raw)
 	if status != http.StatusNotFound {
 		t.Fatalf("unknown op: %d", status)
+	}
+}
+
+// Search operations share the service's concurrency limit: over it they are
+// refused with a retryable 429 and never reach S3. Reads of one message are
+// not searches and are not limited.
+func TestSearchesOverTheConcurrencyLimitAreRefused(t *testing.T) {
+	h := newHarness(t, map[string]string{"EXPLORER_MAX_API_SEARCHES_PER_TOKEN": "1"})
+	searches := limit.New(2)
+	h.api.searches = searches
+	h.put("emails/2026/06/01/m1", mailFrom("reports@vendor.example", "amazonses.com; dmarc=pass header.from=vendor.example", "Daily", "x"))
+	args := map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01", "subject_contains": "Daily"}
+
+	if status, body := h.post("search_emails", args, h.raw); status != http.StatusOK {
+		t.Fatalf("under the limit: %d %v", status, body)
+	}
+	if searches.Active() != 0 {
+		t.Fatalf("slot not released: %d", searches.Active())
+	}
+
+	// This token's one slot is taken.
+	tokens, _ := h.tokens.List(context.Background())
+	release, err := searches.Acquire("token:"+strconv.FormatInt(tokens[0].ID, 10), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists := h.store.lists
+	status, body := h.post("search_emails", args, h.raw)
+	if status != http.StatusTooManyRequests || body["code"] != "busy" || body["retryable"] != true {
+		t.Fatalf("over the token limit: %d %v", status, body)
+	}
+	if h.store.lists != lists {
+		t.Fatal("a refused search read from S3")
+	}
+	if status, _ := h.post("get_email", map[string]any{"s3_key": "emails/2026/06/01/m1"}, h.raw); status != http.StatusOK {
+		t.Fatalf("get_email is not a search: %d", status)
+	}
+	release()
+
+	// The global limit, held by other callers.
+	for _, other := range []string{"user:a", "user:b"} {
+		if _, err := searches.Acquire(other, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, body := h.post("search_emails_fuzzy", map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01",
+		"keywords": []string{"daily"}}, h.raw); status != http.StatusTooManyRequests || body["code"] != "busy" {
+		t.Fatalf("over the global limit: %d %v", status, body)
 	}
 }

@@ -21,6 +21,11 @@ import (
 // unset. Central mode refuses to start with it.
 const DevSessionSecret = "explorer-dev-session-secret" //nolint:gosec // G101: a public placeholder that central mode refuses, not a credential.
 
+// MaxMessageBytesCeiling is the most EMAIL_MAX_MESSAGE_BYTES may be set to:
+// a message is parsed in memory, so the bound has to stay a bound. SES
+// accepts at most 40 MB per message.
+const MaxMessageBytesCeiling = 1 << 30
+
 // Settings is every knob Explorer reads. Field comments name the variable.
 type Settings struct {
 	// AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN: static
@@ -40,6 +45,24 @@ type Settings struct {
 	// EMAIL_S3_FORCE_PATH_STYLE: bucket in the path, not the host name, for
 	// S3-compatible stores (MinIO, LocalStack) behind AWS_ENDPOINT_URL_S3.
 	S3ForcePathStyle bool
+
+	// Resource bounds (docs/DEPLOYMENT.md, "Resource limits").
+	//
+	// EMAIL_MAX_MESSAGE_BYTES: the largest stored message Explorer downloads
+	// whole (message view, attachments, body search). Larger objects are
+	// refused from their S3 size, before any of the body is read.
+	MaxMessageBytes int
+	// EMAIL_MAX_ATTACHMENT_BYTES: the largest decoded attachment served.
+	MaxAttachmentBytes int
+	// EXPLORER_MAX_CONCURRENT_SEARCHES: searches running at once, UI and
+	// API together.
+	MaxConcurrentSearches int
+	// EXPLORER_MAX_SEARCHES_PER_USER: background searches one signed-in
+	// person may have running.
+	MaxSearchesPerUser int
+	// EXPLORER_MAX_API_SEARCHES_PER_TOKEN: searches one API token may have
+	// running (Fleet runs several tasks on one token).
+	MaxAPISearchesPerToken int
 
 	// Agent search API (/mcp, /api/v1). The web UI is unaffected by these.
 	//
@@ -147,6 +170,12 @@ func FromEnv(env map[string]string) (Settings, error) {
 		SearchJobMaxSeconds: num("EMAIL_SEARCH_JOB_MAX_SECONDS", "120"),
 		S3ForcePathStyle:    Truthy(get("EMAIL_S3_FORCE_PATH_STYLE", "0")),
 
+		MaxMessageBytes:        num("EMAIL_MAX_MESSAGE_BYTES", "134217728"),
+		MaxAttachmentBytes:     num("EMAIL_MAX_ATTACHMENT_BYTES", "104857600"),
+		MaxConcurrentSearches:  num("EXPLORER_MAX_CONCURRENT_SEARCHES", "8"),
+		MaxSearchesPerUser:     num("EXPLORER_MAX_SEARCHES_PER_USER", "2"),
+		MaxAPISearchesPerToken: num("EXPLORER_MAX_API_SEARCHES_PER_TOKEN", "4"),
+
 		SenderAuth:    strings.ToLower(strings.TrimSpace(get("EMAIL_SENDER_AUTH", "required"))),
 		AuthservID:    strings.ToLower(strings.TrimSpace(get("EMAIL_AUTHSERV_ID", "amazonses.com"))),
 		ArchivePrefix: get("EMAIL_S3_ARCHIVE_PREFIX", "emails/attachments/"),
@@ -212,6 +241,21 @@ func FromEnv(env map[string]string) (Settings, error) {
 	}
 	if s.SearchJobMaxSeconds <= 0 {
 		errs = append(errs, "EMAIL_SEARCH_JOB_MAX_SECONDS must be positive")
+	}
+	for _, b := range []struct {
+		name     string
+		value    int
+		min, max int
+	}{
+		{"EMAIL_MAX_MESSAGE_BYTES", s.MaxMessageBytes, 1, MaxMessageBytesCeiling},
+		{"EMAIL_MAX_ATTACHMENT_BYTES", s.MaxAttachmentBytes, 1, MaxMessageBytesCeiling},
+		{"EXPLORER_MAX_CONCURRENT_SEARCHES", s.MaxConcurrentSearches, 1, 256},
+		{"EXPLORER_MAX_SEARCHES_PER_USER", s.MaxSearchesPerUser, 1, 256},
+		{"EXPLORER_MAX_API_SEARCHES_PER_TOKEN", s.MaxAPISearchesPerToken, 1, 256},
+	} {
+		if b.value < b.min || b.value > b.max {
+			errs = append(errs, fmt.Sprintf("%s must be from %d to %d (got %d)", b.name, b.min, b.max, b.value))
+		}
 	}
 	if len(errs) > 0 {
 		return s, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))

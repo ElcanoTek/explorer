@@ -357,6 +357,46 @@ them.
 | `EXPLORER_API_TOKEN_DB` | no | `/var/lib/explorer/api_tokens.db` | Token database (hashes only), private to the service user. Back it up with the access database. |
 | `EXPLORER_API_MAX_SECONDS` | no | `240` | One API/MCP call is stopped after this (below the server's 5-minute write timeout). |
 
+### Resource limits
+
+Explorer bounds what one request, one person and the whole service may spend
+on S3, memory and CPU. Nothing is queued: work over a limit is refused at
+once with a clear status, and every refusal is logged as
+`request refused` / `search refused` with the name of the limit (never the
+search terms, the S3 key or the file name).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXPLORER_MAX_CONCURRENT_SEARCHES` | `8` | Searches running at once across the service: the web UI's background searches, Outbox searches, and the API/MCP search operations share this one counter. (1–256) |
+| `EXPLORER_MAX_SEARCHES_PER_USER` | `2` | Background searches one signed-in person may have running, counted by account, so a second browser does not double it. (1–256) |
+| `EXPLORER_MAX_API_SEARCHES_PER_TOKEN` | `4` | Search operations one API token may have running. Fleet runs several tasks on one token; raise this (and the global limit) if agents see `busy`. (1–256) |
+| `EMAIL_MAX_MESSAGE_BYTES` | `134217728` (128 MiB) | Largest stored message Explorer downloads whole, for the message view, an attachment or a body search. SES accepts at most 40 MB. (up to 1 GiB) |
+| `EMAIL_MAX_ATTACHMENT_BYTES` | `104857600` (100 MiB) | Largest decoded attachment Explorer serves. |
+
+What happens at each limit:
+
+| Limit | Response |
+|---|---|
+| Concurrent searches (per person, per token or global) | `429 Too Many Requests` with `Retry-After: 5`. The inbox page says which limit; the API answers `code: busy`, `retryable: true`. No job, goroutine or S3 call is created. A slot is held until the scan has really stopped, so a cancelled or timed-out search frees it as soon as its in-flight S3 calls end. |
+| The same search started twice by one browser | One job: the second request is sent to the search already running. |
+| Message over `EMAIL_MAX_MESSAGE_BYTES` | `413` (API: `code: too_large`), decided from the size S3 reports before any of the body is read. A body search skips such a message. |
+| Attachment over `EMAIL_MAX_ATTACHMENT_BYTES` | `413` (API: `code: too_large`). |
+| Query string over 16 KiB (`/` and `/outbox`) | `414 URI Too Long`. |
+| Sender, recipient, subject or sent-by filter over 256 characters; keywords over 1,024 characters in total or more than 20 of them; more than 31 date ranges | The page explains the bound and no search starts. (API arguments are bounded by its 64 KiB request body.) |
+| Days per search | `EMAIL_S3_MAX_DATE_PREFIX_DAYS`, `EMAIL_S3_MAX_BODY_SEARCH_DAYS` (above). |
+| Runtime | `EMAIL_SEARCH_JOB_MAX_SECONDS` per UI search, `EXPLORER_API_MAX_SECONDS` per API call; both cancel the in-flight S3 calls. |
+
+**S3 calls.** The service builds one S3 client at startup and every search
+shares it. Each call is bounded: 5 s to connect (and again for the TLS
+handshake), 20 s for S3 to start answering, 45 s in total for a LIST or a
+ranged header read, 3 minutes for a whole message. The SDK's standard retryer
+makes at most 3 attempts (throttling, 5xx and connection errors, jittered
+backoff of at most 5 s), all inside those totals. These are fixed in
+`internal/archive/store.go`, not settings. Link-cache payloads
+(`get_download_link`) are streamed to the client rather than held in memory,
+so the message limit does not apply to them; the API's download deadline
+bounds the transfer.
+
 ### Session and CSRF cookie
 
 | Variable | Required | Default | Purpose |
@@ -441,7 +481,9 @@ Opening an attachment makes Explorer read the message, extract that MIME part
 in memory and stream it to the browser. **Nothing is written to disk**, so
 there is no scratch directory to sweep and no cleanup timer: an excerpt of
 private correspondence cannot be left behind by an aborted download or a
-crashed process.
+crashed process. Memory is bounded instead: the message is held to
+`EMAIL_MAX_MESSAGE_BYTES` and the part to `EMAIL_MAX_ATTACHMENT_BYTES`, and
+anything larger is refused with `413` ([Resource limits](#resource-limits)).
 
 Attachment responses carry `Content-Disposition: attachment`,
 `Content-Security-Policy: default-src 'none'; sandbox`,

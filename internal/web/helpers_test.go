@@ -35,7 +35,15 @@ type fakeStore struct {
 	mu      sync.Mutex
 	objects map[string]fakeObject
 	gets    int
+	lists   int
 	listErr error // when set, every listing fails with it
+	// listGate, when set, holds every listing until it is closed or the
+	// caller's context ends: a search that is "running" for as long as a
+	// test needs.
+	listGate chan struct{}
+	// tooLarge keys answer a whole-object read as S3 does for an object
+	// over EMAIL_MAX_MESSAGE_BYTES.
+	tooLarge map[string]bool
 }
 
 type fakeObject struct {
@@ -51,7 +59,24 @@ func (f *fakeStore) put(key, body string, at time.Time) {
 	f.objects[key] = fakeObject{[]byte(body), at}
 }
 
-func (f *fakeStore) List(_ context.Context, prefix, token string, maxKeys int32) (archive.ListPage, error) {
+func (f *fakeStore) listCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
+}
+
+func (f *fakeStore) List(ctx context.Context, prefix, token string, maxKeys int32) (archive.ListPage, error) {
+	f.mu.Lock()
+	f.lists++
+	gate := f.listGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return archive.ListPage{}, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.listErr != nil {
@@ -80,6 +105,9 @@ func (f *fakeStore) Get(_ context.Context, key string, maxBytes int64) ([]byte, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.gets++
+	if maxBytes <= 0 && f.tooLarge[key] {
+		return nil, archive.ErrTooLarge
+	}
 	o, ok := f.objects[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", archive.ErrNoSuchKey, key)

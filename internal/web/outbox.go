@@ -64,6 +64,9 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r, "This Explorer has no Outbox.")
 		return
 	}
+	if queryTooLong(w, r) {
+		return
+	}
 	q := r.URL.Query()
 	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
 	legacy := false
@@ -111,11 +114,30 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("date_to"); raw != "" {
 		page.To = raw
 	}
-	if page.Searched {
+	status := http.StatusOK
+	switch {
+	case page.Searched && mode == "view":
 		page.Error = s.searchOutbox(r.Context(), page)
-		page.Searched = page.Error == ""
+	case page.Searched:
+		if page.Error = filterLengthError(map[string]string{
+			"Recipient": page.Recipient, "Subject": page.Subject, "Sent by": page.SentBy}, page.Keywords); page.Error != "" {
+			break
+		}
+		// An Outbox search runs inside the request, but it is still a scan
+		// of S3: it takes a slot from the same limit as inbox searches. (The
+		// one-day view, like the inbox's, is a single bounded listing.)
+		release, err := s.searches.Acquire(searchCaller(r, s.ownerID(r)), s.settings.MaxSearchesPerUser)
+		if err != nil {
+			page.Error = s.busyMessage(err)
+			status = http.StatusTooManyRequests
+			w.Header().Set("Retry-After", searchRetryAfter)
+			break
+		}
+		page.Error = s.searchOutbox(r.Context(), page)
+		release()
 	}
-	s.render(w, r, http.StatusOK, "outbox", page)
+	page.Searched = page.Searched && page.Error == ""
+	s.render(w, r, status, "outbox", page)
 }
 
 // searchOutbox runs page's search and fills its rows, or returns the error
