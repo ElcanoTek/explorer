@@ -175,10 +175,13 @@ func TestExactSearchRunsAsBackgroundJob(t *testing.T) {
 func TestCancelledSearchExplainsItself(t *testing.T) {
 	e := elcanoEnv(t)
 	owner := "owner"
-	id := e.srv.jobs.start("sig", owner, time.Hour, func(ctx context.Context) ([]archiveRow, int, error) {
+	id, err := e.srv.jobs.start("sig", owner, "user:a", time.Hour, func(ctx context.Context) ([]archiveRow, int, error) {
 		<-ctx.Done()
 		return nil, 0, ctx.Err()
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.srv.jobs.requestCancel(id)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -195,10 +198,13 @@ func TestCancelledSearchExplainsItself(t *testing.T) {
 
 func TestSearchTimeoutIsReportedAsTimeout(t *testing.T) {
 	e := elcanoEnv(t)
-	id := e.srv.jobs.start("sig", "o", 20*time.Millisecond, func(ctx context.Context) ([]archiveRow, int, error) {
+	id, err := e.srv.jobs.start("sig", "o", "user:a", 20*time.Millisecond, func(ctx context.Context) ([]archiveRow, int, error) {
 		<-ctx.Done()
 		return nil, 0, ctx.Err()
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if j := e.srv.jobs.load(id, "sig", "o"); j != nil && j.Status == jobCancelled {

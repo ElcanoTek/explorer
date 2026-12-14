@@ -13,8 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ElcanoTek/explorer/internal/archive"
+	"github.com/ElcanoTek/explorer/internal/limit"
 )
 
 type rowView struct {
@@ -111,12 +113,94 @@ func searchSignature(mode string, windows []dateWindow, maxResults int, sender, 
 		}
 		return "0"
 	}
-	norm := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	// The signature is what makes two requests "the same search" (a job is
+	// reused for it), so it keeps exactly what the search acts on. The
+	// archive lower-cases the filters and nothing else: surrounding space is
+	// part of a substring filter (" invoice" does not match "Invoice 123"),
+	// so it is part of the signature too. Each value is quoted, so one
+	// holding the separator cannot pass for two.
+	norm := func(v string) string { return strconv.Quote(strings.ToLower(v)) }
 	return strings.Join([]string{
 		mode, strings.Join(ws, "|"), strconv.Itoa(maxResults),
 		norm(sender), norm(recipient), norm(subject), norm(keywords),
 		flag(matchAll), flag(searchSubject), flag(searchSender), flag(searchBody),
 	}, "::")
+}
+
+// Bounds on what one search request may carry. They are enforced here, on
+// the server; the form's maxlength attributes only mirror them.
+const (
+	// maxSearchQueryBytes is the longest query string an inbox or Outbox
+	// request may have (414 above it). View pagination keeps a stack of
+	// cursor ids in the URL, which is what needs the room.
+	maxSearchQueryBytes = 16 << 10
+	// maxFilterChars bounds each of sender, recipient, subject and sent-by.
+	maxFilterChars = 256
+	// maxKeywordChars bounds the whole comma-separated keyword field.
+	maxKeywordChars = 1024
+	// maxKeywords bounds the number of fuzzy keywords.
+	maxKeywords = 20
+	// maxDateWindows bounds the number of date ranges in one search.
+	maxDateWindows = 31
+	// searchRetryAfter is the Retry-After of a 429, in seconds.
+	searchRetryAfter = "5"
+)
+
+// filterLengthError is the message for an over-long filter, or "".
+func filterLengthError(filters map[string]string, keywords string) string {
+	for _, label := range []string{"Sender", "Recipient", "Subject", "Sent by"} {
+		if utf8.RuneCountInString(filters[label]) > maxFilterChars {
+			return fmt.Sprintf("%s filter is too long. Keep it at or under %d characters.", label, maxFilterChars)
+		}
+	}
+	if utf8.RuneCountInString(keywords) > maxKeywordChars {
+		return fmt.Sprintf("Keywords are too long. Keep them at or under %d characters in total.", maxKeywordChars)
+	}
+	n := 0
+	for _, k := range strings.Split(keywords, ",") {
+		if strings.TrimSpace(k) != "" {
+			n++
+		}
+	}
+	if n > maxKeywords {
+		return fmt.Sprintf("Too many keywords (%d). Use at most %d per search.", n, maxKeywords)
+	}
+	return ""
+}
+
+// queryTooLong answers 414 for a query string over maxSearchQueryBytes and
+// reports whether it did. route is the handler's own fixed name for the log:
+// nothing taken from the request is logged.
+func queryTooLong(w http.ResponseWriter, r *http.Request, route string) bool {
+	if len(r.URL.RawQuery) <= maxSearchQueryBytes {
+		return false
+	}
+	slog.Warn("request refused", "limit", "query_bytes", "route", route, "max", maxSearchQueryBytes)
+	http.Error(w, "Request URI Too Long", http.StatusRequestURITooLong)
+	return true
+}
+
+// searchCaller is who a search counts against: the signed-in person, or
+// the browser session when there is no identity to name.
+func searchCaller(r *http.Request, owner string) string {
+	if id := identityFrom(r); id != nil {
+		if who := strings.ToLower(strings.TrimSpace(firstNonEmpty(id.Email, id.Subject))); who != "" {
+			return "user:" + who
+		}
+	}
+	return "session:" + owner
+}
+
+// busyMessage logs a search refused by the concurrency limit (which limit,
+// never who or what was searched) and returns the sentence the page shows.
+func (s *Server) busyMessage(err error) string {
+	scope, msg := "server", "Explorer is running as many searches as it allows right now. Wait a few seconds and try again."
+	if errors.Is(err, limit.ErrCallerBusy) {
+		scope = "user"
+		msg = "You already have the maximum number of searches running. Wait for one to finish, or cancel it, then try again."
+	}
+	slog.Warn("search refused", "limit", "concurrent_searches", "scope", scope, "active", s.searches.Active())
+	return msg
 }
 
 func (s *Server) ownerID(r *http.Request) string {
@@ -159,6 +243,9 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		// GET patterns also match HEAD; a HEAD must not start an S3 search.
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if queryTooLong(w, r, "inbox") {
 		return
 	}
 	q := r.URL.Query()
@@ -230,9 +317,12 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 			ranges = []dayRange{{selectedDay, selectedDay}}
 		} else {
 			parsed, windows, err := parseDateWindows(q["date_from"], q["date_to"], selectedDay, q.Get("date_ranges"))
-			if err != nil {
+			switch {
+			case err != nil:
 				page.Error = errBadRanges.Error()
-			} else {
+			case len(parsed) > maxDateWindows:
+				page.Error = fmt.Sprintf("Too many date ranges (%d). Use at most %d per search.", len(parsed), maxDateWindows)
+			default:
 				ranges, page.DateWindows = parsed, windows
 				total := countDaysCovered(ranges)
 				maxDays := s.settings.MaxDatePrefixDays
@@ -251,6 +341,10 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	page.SearchedWindows = len(ranges)
+	if page.Error == "" && mode != "view" {
+		page.Error = filterLengthError(map[string]string{
+			"Sender": page.Sender, "Recipient": page.Recipient, "Subject": page.Subject}, page.Keywords)
+	}
 
 	if page.Searched && page.Error == "" {
 		if mode == "view" {
@@ -319,7 +413,8 @@ func (s *Server) viewPage(r *http.Request, page *inboxPage, ranges []dayRange, o
 }
 
 // searchPage runs, polls or cancels a background search. It returns true
-// when it already answered with a redirect.
+// when it already answered: with a redirect, or with a 429 page when the
+// search was refused by the concurrency limit.
 func (s *Server) searchPage(w http.ResponseWriter, r *http.Request, page *inboxPage, ranges []dayRange, owner string) bool {
 	q := r.URL.Query()
 	jobID := q.Get("search_job")
@@ -345,7 +440,13 @@ func (s *Server) searchPage(w http.ResponseWriter, r *http.Request, page *inboxP
 		return false
 	}
 	if job == nil {
-		id := s.startSearch(page, ranges, signature, owner)
+		id, err := s.startSearch(page, ranges, signature, owner, searchCaller(r, owner))
+		if err != nil {
+			page.Error = s.busyMessage(err)
+			w.Header().Set("Retry-After", searchRetryAfter)
+			s.render(w, r, http.StatusTooManyRequests, "inbox", page)
+			return true
+		}
 		pairs := append(withoutKey(queryPairs(r.URL.RawQuery), "search_job"), kv{"search_job", id})
 		http.Redirect(w, r, "/?"+encodePairs(pairs), http.StatusSeeOther)
 		return true
@@ -392,13 +493,13 @@ func (s *Server) searchPage(w http.ResponseWriter, r *http.Request, page *inboxP
 	return false
 }
 
-func (s *Server) startSearch(page *inboxPage, ranges []dayRange, signature, owner string) string {
+func (s *Server) startSearch(page *inboxPage, ranges []dayRange, signature, owner, caller string) (string, error) {
 	mode, maxResults := page.Mode, page.MaxResults
 	sender, recipient, subject, keywords := page.Sender, page.Recipient, page.Subject, page.Keywords
 	fields := archive.FuzzyFields{Subject: page.SearchSubject, Sender: page.SearchSender, Body: page.SearchBody}
 	matchAll := page.MatchAll
 	dr := toArchiveRanges(ranges)
-	return s.jobs.start(signature, owner, time.Duration(s.settings.SearchJobMaxSeconds)*time.Second,
+	return s.jobs.start(signature, owner, caller, time.Duration(s.settings.SearchJobMaxSeconds)*time.Second,
 		func(ctx context.Context) ([]archive.Row, int, error) {
 			if mode == "fuzzy" {
 				if !fields.Subject && !fields.Sender && !fields.Body {

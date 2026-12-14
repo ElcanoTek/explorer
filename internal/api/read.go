@@ -55,6 +55,9 @@ func (a *API) readError(op string, err error) error {
 	if errors.Is(err, archive.ErrTooLarge) {
 		return apiErr(http.StatusRequestEntityTooLarge, "too_large", "That message is larger than Explorer will read.")
 	}
+	if errors.Is(err, archive.ErrAttachmentTooLarge) {
+		return apiErr(http.StatusRequestEntityTooLarge, "too_large", "That attachment is larger than Explorer will serve.")
+	}
 	return a.archiveError(op, err)
 }
 

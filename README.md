@@ -153,6 +153,11 @@ Neither dotenv file is committed. `.env.example` is the annotated template:
 | `EMAIL_HEADER_FETCH_BYTES` | no | `65536` | Bytes fetched per object by the ranged header `GET`. |
 | `EMAIL_S3_FORCE_PATH_STYLE` | no | `0` | Path-style bucket addressing, for S3-compatible stores (MinIO, LocalStack) reached through `AWS_ENDPOINT_URL_S3`. |
 | `EMAIL_SEARCH_JOB_MAX_SECONDS` | no | `120` | Server-side cancellation for a runaway search job. |
+| `EXPLORER_MAX_CONCURRENT_SEARCHES` | no | `8` | Searches running at once, UI and API together; the next one gets `429`. See [Resource limits](docs/DEPLOYMENT.md#resource-limits). |
+| `EXPLORER_MAX_SEARCHES_PER_USER` | no | `2` | Background searches one signed-in person may have running. |
+| `EXPLORER_MAX_API_SEARCHES_PER_TOKEN` | no | `4` | Searches one API token may have running. |
+| `EMAIL_MAX_MESSAGE_BYTES` | no | `134217728` | Largest stored message Explorer downloads whole; larger ones get `413`. |
+| `EMAIL_MAX_ATTACHMENT_BYTES` | no | `104857600` | Largest attachment Explorer serves; larger ones get `413`. |
 | `EMAIL_SENDER_AUTH` | no | `required` | API/MCP searches only: return only mail whose sender the receiver authenticated (`off`: forgeable header match). See [docs/API.md](docs/API.md). |
 | `EMAIL_AUTHSERV_ID` | no | `amazonses.com` | The receiver's authserv-id in `Authentication-Results`. |
 | `EMAIL_S3_ARCHIVE_PREFIX` | no | `emails/attachments/` | The link-archive lambda's prefix; never returned as mail by the API. |

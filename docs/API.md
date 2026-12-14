@@ -78,6 +78,13 @@ A tool result's text is the whole JSON body. Success bodies carry
 `"ok": false, "status": "error", "error", "code"` (and `"retryable": true`
 where a retry may succeed).
 
+Search operations share Explorer's concurrency limit with the web UI
+(`EXPLORER_MAX_CONCURRENT_SEARCHES`, and `EXPLORER_MAX_API_SEARCHES_PER_TOKEN`
+for one token). A search over the limit is refused at once with HTTP `429`,
+`Retry-After: 5`, `"code": "busy"` and `"retryable": true`: it did not run, so
+it says nothing about whether matching mail exists. A message or attachment
+over Explorer's size limits is `413` with `"code": "too_large"`.
+
 ### Results
 
 Each email in `emails` has `s3_key`, `subject`, `from`, `to`, `date`,

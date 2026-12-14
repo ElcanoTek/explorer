@@ -28,6 +28,7 @@ import (
 	"github.com/ElcanoTek/explorer/internal/archive"
 	"github.com/ElcanoTek/explorer/internal/auth"
 	"github.com/ElcanoTek/explorer/internal/config"
+	"github.com/ElcanoTek/explorer/internal/limit"
 	"github.com/ElcanoTek/explorer/internal/mcp"
 )
 
@@ -39,6 +40,7 @@ type Server struct {
 	auth     provider
 	sessions sessionCodec
 	jobs     *jobStore
+	searches *limit.Searches
 	pages    map[string]*template.Template
 	tokens   *apitoken.Store
 	api      *api.API
@@ -86,15 +88,18 @@ func New(ctx context.Context, s config.Settings, opts Options) (*Server, error) 
 		tokens = apitoken.NewStore(s.APITokenDB)
 	}
 	inbox, outbox := archive.New(store, s), archive.NewOutbox(store, s)
+	// One counter for every search the service runs, UI and API alike.
+	searches := limit.New(s.MaxConcurrentSearches)
 	srv := &Server{
 		settings: s,
 		inbox:    inbox,
 		outbox:   outbox,
 		tokens:   tokens,
-		api:      api.New(api.Deps{Inbox: inbox, Outbox: outbox, Settings: s, Tokens: tokens, Now: now}),
+		api:      api.New(api.Deps{Inbox: inbox, Outbox: outbox, Settings: s, Tokens: tokens, Now: now, Searches: searches}),
 		auth:     prov,
 		sessions: sessionCodec{key: []byte(s.SessionSecret), secure: s.UICookieSecure, now: now},
-		jobs:     newJobStore(now),
+		jobs:     newJobStore(now, searches, s.MaxSearchesPerUser),
+		searches: searches,
 		pages:    pages,
 		now:      now,
 	}

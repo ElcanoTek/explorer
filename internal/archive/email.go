@@ -4,6 +4,7 @@
 package archive
 
 import (
+	"cmp"
 	"context"
 	"regexp"
 	"strings"
@@ -377,21 +378,27 @@ func (in *Inbox) Attachment(ctx context.Context, key, filename string) (*Attachm
 		if !ok {
 			break
 		}
-		name := pathName(filename)
-		if name == "" || name == ".." {
-			name = "attachment"
-		}
-		return &Attachment{Name: name, ContentType: part.ContentType(), Data: payload}, nil
+		return in.attachment(filename, part, payload)
 	}
 	// The agent API's names (search results, get_email) are attachmentParts'.
 	if part, ok := reportedAttachment(msg, strings.TrimSpace(filename)); ok {
 		if payload, ok := part.Payload(); ok {
-			name := pathName(filename)
-			if name == "" || name == ".." {
-				name = "attachment"
-			}
-			return &Attachment{Name: name, ContentType: part.ContentType(), Data: payload}, nil
+			return in.attachment(filename, part, payload)
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// attachment wraps a decoded part for download, refusing one over
+// EMAIL_MAX_ATTACHMENT_BYTES. (The message it came from was already held to
+// EMAIL_MAX_MESSAGE_BYTES, which is what bounds the memory used here.)
+func (in *Inbox) attachment(filename string, part *mailmsg.Part, payload []byte) (*Attachment, error) {
+	if len(payload) > cmp.Or(in.s.MaxAttachmentBytes, DefaultMaxAttachmentBytes) {
+		return nil, ErrAttachmentTooLarge
+	}
+	name := pathName(filename)
+	if name == "" || name == ".." {
+		name = "attachment"
+	}
+	return &Attachment{Name: name, ContentType: part.ContentType(), Data: payload}, nil
 }

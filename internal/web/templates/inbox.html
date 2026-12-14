@@ -114,15 +114,15 @@
         <div class="filters__grid">
           <label>
             Sender contains
-            <input type="text" name="sender" value="{{.Sender}}" placeholder="reports@vendor.example" />
+            <input type="text" name="sender" value="{{.Sender}}" maxlength="256" placeholder="reports@vendor.example" />
           </label>
           <label>
             Recipient contains
-            <input type="text" name="recipient" value="{{.Recipient}}" placeholder="archive@example.com" />
+            <input type="text" name="recipient" value="{{.Recipient}}" maxlength="256" placeholder="archive@example.com" />
           </label>
           <label>
             Subject contains
-            <input type="text" name="subject" value="{{.Subject}}" placeholder="Daily report" />
+            <input type="text" name="subject" value="{{.Subject}}" maxlength="256" placeholder="Daily report" />
           </label>
         </div>
       </section>
@@ -133,7 +133,7 @@
         <div class="filters__grid">
           <label class="filters__grid-wide">
             Fuzzy keywords
-            <input type="text" name="keywords" value="{{.Keywords}}" placeholder="daily, invoice, report" />
+            <input type="text" name="keywords" value="{{.Keywords}}" maxlength="1024" placeholder="daily, invoice, report" />
           </label>
         </div>
         <fieldset class="options">

@@ -50,6 +50,31 @@ func TestParsingAndNormalization(t *testing.T) {
 	}
 }
 
+func TestResourceLimitDefaultsAndBounds(t *testing.T) {
+	s, err := FromEnv(map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.MaxConcurrentSearches != 8 || s.MaxSearchesPerUser != 2 || s.MaxAPISearchesPerToken != 4 ||
+		s.MaxMessageBytes != 128<<20 || s.MaxAttachmentBytes != 100<<20 {
+		t.Fatalf("defaults drifted: %+v", s)
+	}
+	for name, bad := range map[string]string{
+		"EXPLORER_MAX_CONCURRENT_SEARCHES":    "0",
+		"EXPLORER_MAX_SEARCHES_PER_USER":      "-1",
+		"EXPLORER_MAX_API_SEARCHES_PER_TOKEN": "100000",
+		"EMAIL_MAX_MESSAGE_BYTES":             "0",
+		"EMAIL_MAX_ATTACHMENT_BYTES":          "9999999999",
+	} {
+		if _, err := FromEnv(map[string]string{name: bad}); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s=%s: err = %v", name, bad, err)
+		}
+	}
+	if _, err := FromEnv(map[string]string{"EXPLORER_MAX_CONCURRENT_SEARCHES": "256", "EMAIL_MAX_MESSAGE_BYTES": "1073741824"}); err != nil {
+		t.Errorf("values at the bound: %v", err)
+	}
+}
+
 func TestBadNumbersAreNamed(t *testing.T) {
 	_, err := FromEnv(map[string]string{"EMAIL_HEADER_FETCH_BYTES": "lots", "EMAIL_SEARCH_JOB_MAX_SECONDS": "0"})
 	if err == nil || !strings.Contains(err.Error(), "EMAIL_HEADER_FETCH_BYTES") || !strings.Contains(err.Error(), "EMAIL_SEARCH_JOB_MAX_SECONDS") {
