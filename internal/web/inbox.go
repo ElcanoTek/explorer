@@ -113,7 +113,13 @@ func searchSignature(mode string, windows []dateWindow, maxResults int, sender, 
 		}
 		return "0"
 	}
-	norm := func(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+	// The signature is what makes two requests "the same search" (a job is
+	// reused for it), so it keeps exactly what the search acts on. The
+	// archive lower-cases the filters and nothing else: surrounding space is
+	// part of a substring filter (" invoice" does not match "Invoice 123"),
+	// so it is part of the signature too. Each value is quoted, so one
+	// holding the separator cannot pass for two.
+	norm := func(v string) string { return strconv.Quote(strings.ToLower(v)) }
 	return strings.Join([]string{
 		mode, strings.Join(ws, "|"), strconv.Itoa(maxResults),
 		norm(sender), norm(recipient), norm(subject), norm(keywords),
@@ -163,12 +169,13 @@ func filterLengthError(filters map[string]string, keywords string) string {
 }
 
 // queryTooLong answers 414 for a query string over maxSearchQueryBytes and
-// reports whether it did.
-func queryTooLong(w http.ResponseWriter, r *http.Request) bool {
+// reports whether it did. route is the handler's own fixed name for the log:
+// nothing taken from the request is logged.
+func queryTooLong(w http.ResponseWriter, r *http.Request, route string) bool {
 	if len(r.URL.RawQuery) <= maxSearchQueryBytes {
 		return false
 	}
-	slog.Warn("request refused", "limit", "query_bytes", "path", r.URL.Path, "max", maxSearchQueryBytes)
+	slog.Warn("request refused", "limit", "query_bytes", "route", route, "max", maxSearchQueryBytes)
 	http.Error(w, "Request URI Too Long", http.StatusRequestURITooLong)
 	return true
 }
@@ -238,7 +245,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if queryTooLong(w, r) {
+	if queryTooLong(w, r, "inbox") {
 		return
 	}
 	q := r.URL.Query()

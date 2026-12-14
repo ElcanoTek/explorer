@@ -226,3 +226,48 @@ func TestSearchInputBounds(t *testing.T) {
 		t.Errorf("outbox sent_by bound not enforced")
 	}
 }
+
+// Two searches are one job only when they would return the same thing. The
+// archive matches filters as lower-cased substrings and keeps their spaces,
+// so " invoice" and "invoice" are different searches and must not share a
+// job; case alone does not make a search different.
+func TestOnlyIdenticalSearchesShareAJob(t *testing.T) {
+	sig := func(sender, recipient, subject, keywords string) string {
+		return searchSignature("exact", []dateWindow{{"2026-06-01", "2026-06-01"}}, 100, sender, recipient, subject, keywords,
+			false, true, true, false)
+	}
+	base := sig("", "", "Invoice", "")
+	if sig("", "", "invoice", "") != base {
+		t.Error("case changed the signature, but the search ignores case")
+	}
+	for name, other := range map[string]string{
+		"leading space":       sig("", "", " Invoice", ""),
+		"trailing space":      sig("", "", "Invoice ", ""),
+		"sender, not subject": sig("Invoice", "", "", ""),
+		"separator in value":  sig("", "", "Invoice::", ""),
+		"keywords":            sig("", "", "Invoice", "x"),
+	} {
+		if other == base {
+			t.Errorf("%s: shares a signature with subject \"Invoice\"", name)
+		}
+	}
+	if sig("a::b", "", "", "") == sig("a", "b", "", "") {
+		t.Error("a value holding the separator passes for two values")
+	}
+
+	// End to end: while "Invoice" is running, " Invoice" gets its own job.
+	e := elcanoEnv(t)
+	gate := make(chan struct{})
+	e.store.listGate = gate
+	t.Cleanup(func() { close(gate) })
+	first := jobParam(t, e.get("/?run_search=1&mode=exact&subject=Invoice"))
+	if same := jobParam(t, e.get("/?run_search=1&mode=exact&subject=invoice")); same != first {
+		t.Errorf("the same search in another case started a second job")
+	}
+	if spaced := jobParam(t, e.get("/?run_search=1&mode=exact&subject=%20Invoice")); spaced == first {
+		t.Fatal("a search for \" Invoice\" was given the running job for \"Invoice\"")
+	}
+	if n := e.srv.searches.Active(); n != 2 {
+		t.Fatalf("active searches = %d, want 2", n)
+	}
+}

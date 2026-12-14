@@ -64,7 +64,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r, "This Explorer has no Outbox.")
 		return
 	}
-	if queryTooLong(w, r) {
+	if queryTooLong(w, r, "outbox") {
 		return
 	}
 	q := r.URL.Query()

@@ -187,9 +187,10 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request, message string
 }
 
 // tooLarge answers 413 for a message or attachment over its size limit, and
-// logs which limit was hit (never the key or the file name).
-func (s *Server) tooLarge(w http.ResponseWriter, r *http.Request, which, heading, message string) {
-	slog.Warn("request refused", "limit", which, "path", r.URL.Path)
+// logs which limit was hit on which route. Both are fixed names from the
+// handler: nothing taken from the request (key, file name, path) is logged.
+func (s *Server) tooLarge(w http.ResponseWriter, r *http.Request, route, which, heading, message string) {
+	slog.Warn("request refused", "limit", which, "route", route)
 	s.render(w, r, http.StatusRequestEntityTooLarge, "auth_error", messagePage{
 		Heading: heading, Message: message, ActionURL: "/", ActionLabel: "Back to Inbox",
 	})
@@ -203,7 +204,7 @@ func (s *Server) handleEmail(w http.ResponseWriter, r *http.Request) {
 	}
 	email, err := s.inbox.GetEmail(r.Context(), key)
 	if errors.Is(err, archive.ErrTooLarge) {
-		s.tooLarge(w, r, "message_bytes", "Message too large",
+		s.tooLarge(w, r, "email", "message_bytes", "Message too large",
 			"This message is larger than Explorer will open. Ask an administrator if you need it.")
 		return
 	}
@@ -234,11 +235,11 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
 	att, err := s.inbox.Attachment(r.Context(), key, filename)
 	switch {
 	case errors.Is(err, archive.ErrTooLarge):
-		s.tooLarge(w, r, "message_bytes", "Message too large",
+		s.tooLarge(w, r, "attachment", "message_bytes", "Message too large",
 			"The message this attachment belongs to is larger than Explorer will open. Ask an administrator if you need it.")
 		return
 	case errors.Is(err, archive.ErrAttachmentTooLarge):
-		s.tooLarge(w, r, "attachment_bytes", "Attachment too large",
+		s.tooLarge(w, r, "attachment", "attachment_bytes", "Attachment too large",
 			"This attachment is larger than Explorer will serve. Ask an administrator if you need it.")
 		return
 	}
