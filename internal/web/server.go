@@ -291,8 +291,11 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 // strict part: no inline handlers, no eval, no other origins, so markup
 // injected into an email body cannot run script. Styles are 'self' only:
 // the templates have no inline styles and the sanitizer strips style
-// attributes and <style> blocks from email bodies. Email bodies may
-// reference remote images, so img-src allows https: and data:. No
+// attributes and <style> blocks from email bodies. Images load from this
+// origin (the attachment route, which serves a message's inline images) or
+// from a data: URL, never from another host: a remote image in an email
+// body is a tracking pixel, and the sanitizer already removes its source,
+// so img-src is the second lock on the same door. No
 // form-action: Elcano-mode logout is a form POST that redirects to the auth
 // host, and browsers apply form-action to that redirect. frame-ancestors
 // 'none' mirrors X-Frame-Options: DENY. Nothing frames, plays media or
@@ -303,7 +306,7 @@ const cspNonPage = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
 func cspForPage(nonce string) string {
 	return "default-src 'self'; script-src 'self' 'nonce-" + nonce + "'; style-src 'self'; " +
-		"img-src 'self' data: https:; font-src 'self'; connect-src 'self'; " +
+		"img-src 'self' data:; font-src 'self'; connect-src 'self'; " +
 		"media-src 'none'; frame-src 'none'; worker-src 'none'; " +
 		"object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 }

@@ -32,6 +32,10 @@ and attachment download over the archive you already own.
   `<script>`/`<style>` blocks and event handlers are stripped, `data:` links
   are dropped while inline `data:` images survive, and `cid:` references are
   rewritten to Explorer's own attachment endpoint.
+- **No remote images.** An image in a message that points at another server
+  (a tracking pixel, a hosted logo) is not loaded: opening an archived
+  message never tells its sender that it was read. The image's alt text is
+  shown in its place; images attached to the message itself still render.
 - **Attachment download**, including inline images referenced by
   `Content-ID` or `Content-Location`.
 - **Cancellable background searches.** Long scans run in the background with
