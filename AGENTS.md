@@ -184,13 +184,18 @@ in ElcanoTek/flag, not patched here.
 - **Email HTML is hostile.** `internal/htmlsafe` parses with
   `golang.org/x/net/html` and rebuilds the markup from an explicit
   tag/attribute/scheme allow-list; `data:`/`cid:` survive only on `<img>`,
-  and a link's scheme must be http, https, mailto or relative. The output is
+  and a link's scheme must be http, https, mailto or relative. An `<img>`
+  keeps its source only for `data:`, `cid:` or the `/attachment?` route:
+  remote, protocol-relative and other relative sources are removed, because
+  a remote image is a tracking pixel. A link with a `target` always gets
+  `rel="noopener noreferrer"`. The output is
   emitted as `template.HTML`, so the sanitizer IS the boundary. The linkifier
   must only ever see that sanitized (or escaped) output. The tests hold an XSS
   corpus and the recorded golden output; widening the allow-list needs a very
   good reason.
 - **CSP** (`internal/web/server.go`): one nonce'd inline script (the theme
   bootstrap), everything else same-origin files; `style-src 'self'`;
+  `img-src 'self' data:` (no remote images);
   `object-src`, `frame-src`, `media-src`, `worker-src` and `base-uri` all
   `'none'` — defence in depth behind the sanitizer, not instead. No
   `form-action` (it would break Elcano logout's redirect). Scripts may set

@@ -131,7 +131,9 @@ license header and LICENSE file instead (`internal/dotenv`, see `NOTICE`).
   server-side timeout reach in-flight S3 calls.
 - **HTML mail is hostile input.** Body rendering goes through
   `internal/htmlsafe` with an explicit allow-list, and `data:`/`cid:` URLs
-  are permitted for inline images but rejected for links. Widening that list
+  are permitted for inline images but rejected for links. Remote images
+  are never loaded (the sanitizer removes the source and the CSP has no
+  remote `img-src`). Widening that list
   needs a very good reason. The linkifier runs only on sanitized (or escaped)
   output; the tests pin the whole pipeline, XSS corpus included.
 - **Header reads are ranged GETs.** Keep the per-row cost proportional to

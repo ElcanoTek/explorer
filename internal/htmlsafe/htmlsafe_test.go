@@ -41,8 +41,8 @@ var intentionalDifferences = map[string]struct{ want, why string }{
 		"foreign (MathML) content is dropped wholesale; bleach kept a <table>.",
 	},
 	"xss_noscript": {
-		`&lt;p title="<img src="x">"&gt;`,
-		"<noscript> is raw text with scripting on, as in a browser; the <img> after it is real and loses its handler either way.",
+		`&lt;p title="<img>"&gt;`,
+		"<noscript> is raw text with scripting on, as in a browser; the <img> after it is real and loses its handler either way (and its non-local source).",
 	},
 	"xss_template": {
 		"",
@@ -65,8 +65,32 @@ var intentionalDifferences = map[string]struct{ want, why string }{
 	// so they are re-emitted alphabetically. Attribute order has no
 	// meaning in HTML; the values and the allow-list are unchanged.
 	"link_target_rel": {
-		`<a href="https://example.com" rel="noopener nofollow" target="_blank">ok</a>`,
-		"formatting-element attributes are emitted in name order.",
+		`<a href="https://example.com" rel="noopener noreferrer nofollow" target="_blank">ok</a>`,
+		"formatting-element attributes are emitted in name order; a link with a target also gets noreferrer.",
+	},
+	// Go-only, deliberate: an image source that would make the browser
+	// contact another origin (or that is not Explorer's attachment route) is
+	// removed, so opening a message cannot fire a tracking pixel. bleach and
+	// nh3 kept http/https and relative sources.
+	"img_https": {
+		`<img alt="p">`,
+		"a remote image source is removed; the alt text stays.",
+	},
+	"linkify_in_attr_not_linked": {
+		`<img alt="https://example.com">`,
+		"a remote image source is removed; the alt text is still not linked.",
+	},
+	"xss_attr_breakout": {
+		`<img alt="&quot; onerror=alert(1) x=&quot;">`,
+		"a remote image source is removed; the alt value stays one quoted attribute.",
+	},
+	"xss_onerror": {
+		"<img>",
+		"a relative image source that is not the attachment route is removed with the handler.",
+	},
+	"xss_srcset": {
+		"<img>",
+		"srcset was always dropped; the remote src now goes too.",
 	},
 	"xss_math_href": {
 		"",
@@ -210,6 +234,71 @@ func TestDataAndCidImagesStillRender(t *testing.T) {
 	in := `<img src="data:image/gif;base64,R0lGOD=="><img src="cid:logo">`
 	if out := RenderHTMLPreview(in); out != in {
 		t.Fatalf("got %q", out)
+	}
+}
+
+// A remote image is a tracking pixel: the browser fetches it as soon as the
+// message opens. No source that leaves Explorer may survive, however it is
+// spelled.
+func TestRemoteImageSourcesAreRemoved(t *testing.T) {
+	for _, src := range []string{
+		"https://tracker.example/pixel", "http://tracker.example/pixel",
+		"HTTPS://tracker.example/pixel", " https://tracker.example/pixel",
+		"ht\ttps://tracker.example/pixel", "\x01https://tracker.example/pixel",
+		"//tracker.example/pixel", "/\t/tracker.example/pixel", " //tracker.example/pixel",
+		`/\tracker.example/pixel`, `\\tracker.example/pixel`, `\/tracker.example/pixel`,
+		"/%2Ftracker.example/pixel", "/pixel.gif", "pixel.gif", "./pixel.gif", "../pixel.gif",
+		"?x=1", "#x", "/attachment", "/attachments?x=1", "/x/../attachment?x=1",
+		"https:tracker.example/pixel", "https:/tracker.example", "http://", "://tracker.example",
+		"ftp://tracker.example/p", "file:///etc/passwd", "blob:https://tracker.example/1",
+		"mailto:a@tracker.example", "javascript:alert(1)", "about:blank",
+	} {
+		out := RenderHTMLPreview(`<p>x<img alt="logo" src="` + src + `" width="1" height="1"></p>`)
+		if out != `<p>x<img alt="logo" width="1" height="1"></p>` {
+			t.Errorf("src %q -> %q", src, out)
+		}
+	}
+	// Every other way an element could fetch on its own is already outside
+	// the allow-list; pin that with the pixel's usual disguises.
+	for _, in := range []string{
+		`<img srcset="https://tracker.example/p 1x">`,
+		`<picture><source srcset="https://tracker.example/p"><img></picture>`,
+		`<table background="https://tracker.example/p"><tr><td background="//tracker.example/p">x</td></tr></table>`,
+		`<p style="background:url(https://tracker.example/p)">x</p>`,
+		`<link rel="stylesheet" href="https://tracker.example/p.css">`,
+		`<iframe src="https://tracker.example/p"></iframe><embed src="https://tracker.example/p">`,
+		`<object data="https://tracker.example/p"></object><video poster="https://tracker.example/p"></video>`,
+		`<input type="image" src="https://tracker.example/p"><audio src="https://tracker.example/p"></audio>`,
+		`<svg><image href="https://tracker.example/p"/></svg>`,
+	} {
+		if out := Sanitize(in); strings.Contains(out, "tracker.example") {
+			t.Errorf("%q -> %q", in, out)
+		}
+	}
+}
+
+// The attachment route is the one path an image may load from: GetEmail
+// rewrites a message's cid: references to it.
+func TestLocalAttachmentImagesStillRender(t *testing.T) {
+	in := `<img src="/attachment?s3_key=emails%2Fa&amp;filename=logo.png" alt="logo">`
+	if out := RenderHTMLPreview(in); out != in {
+		t.Fatalf("got %q", out)
+	}
+}
+
+// A link that opens a new window must not hand the opened page
+// window.opener or a Referer, whatever rel the sender wrote.
+func TestNewWindowLinksGetSafeRel(t *testing.T) {
+	for in, want := range map[string]string{
+		`<a href="https://example.com" target="_blank">x</a>`:                           `<a href="https://example.com" target="_blank" rel="noopener noreferrer nofollow">x</a>`,
+		`<a href="https://example.com" rel="opener" target="_blank">x</a>`:              `<a href="https://example.com" rel="opener noopener noreferrer nofollow" target="_blank">x</a>`,
+		`<a href="https://example.com" rel="NoOpener" target="x">x</a>`:                 `<a href="https://example.com" rel="NoOpener noreferrer nofollow" target="x">x</a>`,
+		`<a href="https://example.com" rel="noreferrer noopener" target="_blank">x</a>`: `<a href="https://example.com" rel="noreferrer noopener nofollow" target="_blank">x</a>`,
+		`<a href="https://example.com" rel="author">x</a>`:                              `<a href="https://example.com" rel="author nofollow">x</a>`,
+	} {
+		if got := RenderHTMLPreview(in); got != want {
+			t.Errorf("%q\n got %q\nwant %q", in, got, want)
+		}
 	}
 }
 

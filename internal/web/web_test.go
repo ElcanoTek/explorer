@@ -242,6 +242,41 @@ func TestEmailDetailRendersSanitizedBody(t *testing.T) {
 	}
 }
 
+// Opening a message must not make the browser fetch anything from a host
+// the sender chose: the remote image loses its source in the markup, the
+// page's CSP would refuse it anyway, and the message's own inline image
+// still loads from the attachment route.
+func TestEmailDetailBlocksRemoteImagesAndKeepsInlineOnes(t *testing.T) {
+	e := elcanoEnv(t)
+	key, at := todayKey("pixel")
+	e.store.put(key, "From: news@vendor.example\r\nTo: b@example.com\r\nSubject: Pixel\r\nMIME-Version: 1.0\r\n"+
+		"Content-Type: multipart/related; boundary=b\r\n\r\n"+
+		"--b\r\nContent-Type: text/html\r\n\r\n"+
+		"<p>Report<img src=\"https://tracker.example/pixel?u=1\" width=\"1\" height=\"1\">"+
+		"<img src=\"http://tracker.example/a.gif\"><img src=\"//tracker.example/b.gif\">"+
+		"<img alt=\"logo\" src=\"cid:logo@vendor.example\"></p>\r\n"+
+		"--b\r\nContent-Type: image/png\r\nContent-ID: <logo@vendor.example>\r\n"+
+		"Content-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--b--\r\n", at)
+	resp := e.get("/email?s3_key=" + url.QueryEscape(key))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if strings.Contains(resp.body, "tracker.example") {
+		t.Errorf("a remote image source reached the page:\n%s", resp.body)
+	}
+	if !regexp.MustCompile(`<img alt="logo" src="/attachment\?s3_key=[^"]+&amp;filename=logo\.png">`).MatchString(resp.body) {
+		t.Errorf("the inline image is not served from the attachment route:\n%s", resp.body)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "img-src 'self' data:;") || strings.Contains(csp, "https:") || strings.Contains(csp, "http:") {
+		t.Errorf("the message page's CSP lets a remote image load: %s", csp)
+	}
+	img := e.get("/attachment?s3_key=" + url.QueryEscape(key) + "&filename=logo.png")
+	if img.StatusCode != http.StatusOK || img.Header.Get("Content-Type") != "image/png" {
+		t.Errorf("inline image: %d %q", img.StatusCode, img.Header.Get("Content-Type"))
+	}
+}
+
 func TestAttachmentStreamsFromMemorySandboxed(t *testing.T) {
 	e := elcanoEnv(t)
 	key, at := todayKey("att")
@@ -666,13 +701,13 @@ func TestPagesCarryNonceCSPAndNoInlineHandlers(t *testing.T) {
 	if m == nil {
 		t.Fatalf("csp %q", csp)
 	}
-	for _, want := range []string{"default-src 'self'", "style-src 'self';", "img-src 'self' data: https:", "frame-ancestors 'none'",
+	for _, want := range []string{"default-src 'self'", "style-src 'self';", "img-src 'self' data:;", "frame-ancestors 'none'",
 		"object-src 'none'", "frame-src 'none'", "media-src 'none'", "worker-src 'none'", "base-uri 'none'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("csp lacks %q", want)
 		}
 	}
-	for _, bad := range []string{"unsafe-inline", "unsafe-eval", "http:", "*"} {
+	for _, bad := range []string{"unsafe-inline", "unsafe-eval", "http:", "https:", "*"} {
 		if strings.Contains(csp, bad) {
 			t.Errorf("csp allows %q: %s", bad, csp)
 		}

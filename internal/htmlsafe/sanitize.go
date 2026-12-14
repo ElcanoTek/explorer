@@ -16,6 +16,7 @@ package htmlsafe
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -49,28 +50,53 @@ var dropWithContent = map[string]bool{
 
 var voidTags = map[string]bool{"br": true, "hr": true, "img": true}
 
-// Scheme lists. data:/cid: exist only so inline images survive; a link to
-// a data: URL is a phishing/XSS vector with no legitimate use in mail.
+// Scheme lists. A link may leave Explorer (the reader chooses to follow
+// it); an image may not, because the browser fetches it by itself as soon
+// as the message opens, which tells a sender-controlled server who read the
+// message, when and from where (a tracking pixel). So an image keeps its
+// source only when the browser needs no other origin for it: an inline
+// data: or cid: image, or Explorer's own attachment route (what GetEmail
+// rewrites a message's cid: references to). A link to a data: URL is a
+// phishing/XSS vector with no legitimate use in mail.
 var (
 	linkSchemes  = map[string]bool{"http": true, "https": true, "mailto": true}
-	imageSchemes = map[string]bool{"http": true, "https": true, "mailto": true, "data": true, "cid": true}
+	imageSchemes = map[string]bool{"data": true, "cid": true}
 	schemeRE     = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
 )
 
-// urlScheme reads a URL's scheme the way a browser does: ASCII control
-// characters and spaces anywhere in the value are ignored first. "" means
-// the URL is relative.
-func urlScheme(value string) string {
-	compact := strings.Map(func(r rune) rune {
+// localImagePrefix starts every image URL Explorer serves itself.
+const localImagePrefix = "/attachment?"
+
+// compactURL drops what a browser ignores when it reads a URL: ASCII
+// control characters and spaces anywhere in the value.
+func compactURL(value string) string {
+	return strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
 	}, value)
-	if m := schemeRE.FindStringSubmatch(compact); m != nil {
+}
+
+// urlScheme reads a URL's scheme the way a browser does (compactURL
+// first). "" means the URL is relative.
+func urlScheme(value string) string {
+	if m := schemeRE.FindStringSubmatch(compactURL(value)); m != nil {
 		return strings.ToLower(m[1])
 	}
 	return ""
+}
+
+// imageSourceAllowed reports whether an <img src> can be shown without the
+// browser contacting another origin. Remote (http, https), protocol-relative
+// (//host/…, also written /\host or with control characters inside) and
+// other relative sources are all refused; only the attachment route passes
+// as a path.
+func imageSourceAllowed(value string) bool {
+	if s := urlScheme(value); s != "" {
+		return imageSchemes[s]
+	}
+	return strings.HasPrefix(compactURL(value), localImagePrefix)
 }
 
 func attrAllowed(tag, name, value string) bool {
@@ -85,10 +111,44 @@ func attrAllowed(tag, name, value string) bool {
 		s := urlScheme(value)
 		return s == "" || linkSchemes[s]
 	case tag == "img" && name == "src":
-		s := urlScheme(value)
-		return s == "" || imageSchemes[s]
+		return imageSourceAllowed(value)
 	}
 	return true
+}
+
+// newWindowRel are the rel tokens a link that opens a new window must
+// carry, so the opened page gets neither window.opener nor a Referer.
+var newWindowRel = []string{"noopener", "noreferrer"}
+
+// anchorAttrs returns an <a>'s attributes with newWindowRel added to rel
+// when the link names a target. Links without a target are left as written.
+func anchorAttrs(attrs []html.Attribute) []html.Attribute {
+	target, rel := false, -1
+	for i, a := range attrs {
+		if a.Namespace != "" {
+			continue
+		}
+		switch a.Key {
+		case "target":
+			target = true
+		case "rel":
+			rel = i
+		}
+	}
+	if !target {
+		return attrs
+	}
+	out := append([]html.Attribute(nil), attrs...)
+	if rel < 0 {
+		return append(out, html.Attribute{Key: "rel", Val: strings.Join(newWindowRel, " ")})
+	}
+	have := strings.Fields(strings.ToLower(out[rel].Val))
+	for _, token := range newWindowRel {
+		if !slices.Contains(have, token) {
+			out[rel].Val = strings.TrimSpace(out[rel].Val + " " + token)
+		}
+	}
+	return out
 }
 
 var bodyContext = &html.Node{Type: html.ElementNode, Data: "body", DataAtom: atom.Body}
@@ -125,7 +185,11 @@ func writeNode(b *strings.Builder, n *html.Node) {
 	if keep {
 		b.WriteByte('<')
 		b.WriteString(n.Data)
-		for _, a := range n.Attr {
+		attrs := n.Attr
+		if n.Data == "a" {
+			attrs = anchorAttrs(attrs)
+		}
+		for _, a := range attrs {
 			if a.Namespace != "" || !attrAllowed(n.Data, a.Key, a.Val) {
 				continue
 			}
