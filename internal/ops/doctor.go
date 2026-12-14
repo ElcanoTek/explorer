@@ -471,8 +471,9 @@ func (d *doctor) checkCaddy(ctx context.Context) {
 	if raw, err := os.ReadFile(snippet); err == nil { //nolint:gosec // G304: the marker-owned site file planCaddySite found.
 		if logs, redacted := caddyAccessLogRedaction(string(raw)); logs {
 			d.add("caddy-log-redaction", redacted, "Caddy's access log drops query strings",
-				"Caddy's access log in "+snippet+" records full URLs, and Explorer's query strings carry search terms, "+
-					"S3 keys and attachment names — replace its `log` block with the redacting one "+
+				"Caddy's access log in "+snippet+" does not remove the whole query string from the logged URL "+
+					"(no filter on request>uri, or one that rewrites only part of it), and Explorer's query strings carry "+
+					"search terms, S3 keys and attachment names — replace its `log` block with the redacting one "+
 					"(docs/DEPLOYMENT.md, \"Logs, audit and retention\"; or rerun bootstrap), then: explorer tls reload", true)
 		}
 	}

@@ -176,3 +176,77 @@ func TestDoctorWarnsWhenTheInstalledCaddySiteLogsQueryStrings(t *testing.T) {
 		t.Fatal("caddy-log-redaction reported for a site without an access log")
 	}
 }
+
+// A `request>uri regexp` rule is judged by what it does to a URI, not by
+// being there: one that rewrites a single parameter still logs the search
+// terms and S3 keys, and must not earn "the access log drops query strings".
+func TestCaddyURIRegexpMustRemoveTheWholeQuery(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pattern, replacement string
+		drops                bool
+	}{
+		"the template's rule":      {"[?].*", "?redacted", true},
+		"escaped, empty":           {`\?.*`, "", true},
+		"anchored":                 {`\?.*$`, "", true},
+		"capture the path":         {`^([^?]*)\?.*$`, "${1}", true},
+		"whole URI replaced":       {`^(/[^?]*).*$`, "$1", true},
+		"one parameter":            {"ticket=[^&]*", "ticket=redacted", false},
+		"one parameter, removed":   {"[?&]s3_key=[^&]*", "", false},
+		"values only":              {"=[^&]*", "=x", false},
+		"first parameter kept":     {"&.*", "", false},
+		"only when it has sender":  {`\?.*sender.*`, "", false},
+		"query kept in a group":    {`\?(.*)`, "?[$1]", false},
+		"non-greedy to first amp":  {`\?.*?&`, "?", false},
+		"fragment only":            {"#.*", "", false},
+		"matches nothing":          {"zzz", "", false},
+		"does not compile":         {"[?.*", "", false},
+		"empty pattern":            {"", "", false},
+		"path rewritten too":       {"^.*$", "redacted", false},
+		"lowercase letters masked": {"[a-z]", "x", false},
+	} {
+		if got := caddyURIRegexpDropsQuery(tc.pattern, tc.replacement); got != tc.drops {
+			t.Errorf("%s: %q → %q: drops=%v, want %v", name, tc.pattern, tc.replacement, got, tc.drops)
+		}
+	}
+
+	site := func(rule string) string {
+		return CaddyMarker + "\nexplorer.example {\n\tlog {\n\t\tformat filter {\n\t\t\twrap console\n\t\t\tfields {\n\t\t\t\t" +
+			rule + "\n\t\t\t}\n\t\t}\n\t}\n}\n"
+	}
+	for name, tc := range map[string]struct {
+		rule     string
+		redacted bool
+	}{
+		"one parameter":        {`request>uri regexp "ticket=[^&]*" "ticket=redacted"`, false},
+		"values only":          {`request>uri regexp "=[^&]*" "=x"`, false},
+		"no pattern":           {`request>uri regexp`, false},
+		"bad pattern":          {`request>uri regexp "[?.*" ""`, false},
+		"too many arguments":   {`request>uri regexp "[?].*" "" extra`, false},
+		"delete with a tail":   {`request>uri delete please`, false},
+		"quoted":               {`request>uri regexp "[?].*" "?redacted"`, true},
+		"backquoted":           {"request>uri regexp `\\?.*` `?redacted`", true},
+		"bare, no replacement": {`request>uri regexp [?].*`, true},
+		"quoted, with a space": {`request>uri regexp "[?].*" "? redacted"`, true},
+		"delete":               {`request>uri delete`, true},
+		"partial, then whole":  {"request>uri regexp \"ticket=[^&]*\" \"\"\n\t\t\t\trequest>uri regexp \"[?].*\" \"\"", true},
+	} {
+		if _, redacted := caddyAccessLogRedaction(site(tc.rule)); redacted != tc.redacted {
+			t.Errorf("%s: redacted=%v, want %v", name, redacted, tc.redacted)
+		}
+	}
+
+	// Doctor on a customised site with a one-parameter rewrite: a warning,
+	// not "Caddy's access log drops query strings".
+	fx := newDoctorFixture(t, healthyDotenv())
+	fx.f.tools["caddy"] = true
+	caddyDir := filepath.Dir(fx.d.p.Caddyfile)
+	if err := os.MkdirAll(filepath.Join(caddyDir, "conf.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, fx.d.p.Caddyfile, "import conf.d/*.caddy\n", 0o644)
+	writeFile(t, filepath.Join(caddyDir, "conf.d", "explorer.caddy"),
+		strings.Replace(site(`request>uri regexp "ticket=[^&]*" "ticket=redacted"`), "\tlog {", "\treverse_proxy 127.0.0.1:8080\n\tlog {", 1), 0o644)
+	if c := fx.run(t)["caddy-log-redaction"]; c.Status != "warn" || !strings.Contains(c.Detail, "rewrites only part of it") {
+		t.Fatalf("partial rewrite: %+v", c)
+	}
+}

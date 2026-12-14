@@ -542,6 +542,9 @@ and never a cookie, token, message body or attachment.
 Search jobs and view cursors live in memory only and are dropped after 15
 idle minutes or a restart. Attachments are never written to disk.
 
+Revocation is not deletion: a revoked token and a disabled access entry
+keep their rows (see [Retention](#retention)).
+
 **There is no per-message audit trail.** Explorer does not record who opened
 which message or ran which search: the request log has paths without
 identities, and the databases above record sign-in state, not activity. If a
@@ -559,7 +562,8 @@ Explorer sets no retention of its own; these are the operator's decisions.
 |---|---|---|
 | Caddy and Explorer journals | journald's limits on the host (by default a share of the disk, with no age limit) | `SystemMaxUse=` / `MaxRetentionSec=` in `/etc/systemd/journald.conf`, then `sudo systemctl restart systemd-journald`. Choose an age limit that matches the client's policy; 30 days is a reasonable ceiling for access logs. |
 | Sessions and logout events (central mode) | sessions end at `EXPLORER_SESSION_IDLE_SECONDS` / `EXPLORER_SESSION_ABSOLUTE_SECONDS`; revoked and expired rows are deleted at the next sign-in, old logout events when the next one arrives | those settings |
-| Access list, API tokens | until an operator revokes or removes them (`explorer access`, `explorer token`) | — |
+| Access list (central mode) | **indefinitely.** Revoking access (`explorer access revoke`, or a revocation from Auth) disables the entry and ends that person's sessions; it does not delete the row. The email address and its created/updated times stay in the database. | Explorer has no purge command. Removing a disabled entry means deleting its row from `access_entries` in the access database by hand, with the service stopped and a backup taken. |
+| API tokens | **indefinitely.** `explorer token revoke` sets `revoked_at` and the token stops working; the row (label, prefix, token hash, scopes, created, last used, revoked) is kept. | As above: no purge command; delete the row from `api_tokens` by hand if policy requires it. |
 | Backups of the two databases | wherever the operator put them ([Explorer access database and backups](#explorer-access-database-and-backups)) | the backup job |
 
 Anything shipped off the box (a log collector, a support bundle, a pasted

@@ -284,8 +284,10 @@ func proxiesTo(v any, upstream string) bool {
 // Explorer's query strings carry search terms, senders, subjects, S3 keys,
 // attachment names and signed download tickets, so an access log may keep
 // the path only. A filter on request>uri counts when it removes the field
-// (delete) or rewrites it (regexp); the per-parameter `query` filter does
-// not, because it only covers the names it lists.
+// (delete), or when it is a regexp rewrite that caddyURIRegexpDropsQuery has
+// run and seen remove the whole query. A rewrite of one parameter
+// (`ticket=[^&]*`) does not count, and neither does the per-parameter
+// `query` filter: both cover only what they name.
 func caddyAccessLogRedaction(text string) (logs, redacted bool) {
 	redacted = true
 	depth, logDepth, found := 0, -1, false
@@ -304,9 +306,14 @@ func caddyAccessLogRedaction(text string) (logs, redacted bool) {
 				continue
 			}
 			logDepth, found = depth, false
-		case logDepth >= 0 && len(fields) >= 2 && fields[0] == "request>uri" &&
-			(fields[1] == "delete" || fields[1] == "regexp"):
-			found = true
+		case logDepth >= 0 && len(fields) >= 2 && fields[0] == "request>uri":
+			args := caddyArgs(code)
+			if fields[1] == "delete" && len(args) == 2 {
+				found = true
+			}
+			if fields[1] == "regexp" && (len(args) == 3 || len(args) == 4) {
+				found = found || caddyURIRegexpDropsQuery(args[2], strings.Join(args[3:], ""))
+			}
 		}
 		if opens {
 			depth++
@@ -322,6 +329,79 @@ func caddyAccessLogRedaction(text string) (logs, redacted bool) {
 		redacted = false // unterminated block: do not vouch for it
 	}
 	return logs, logs && redacted
+}
+
+// caddyArgs splits one Caddyfile line into its tokens the way Caddy's lexer
+// does for the cases a filter rule uses: bare words, "double quoted" (a
+// backslash escapes only a quote) and `backquoted` (verbatim).
+func caddyArgs(code string) []string {
+	var args []string
+	for i := 0; i < len(code); {
+		switch c := code[i]; c {
+		case ' ', '\t':
+			i++
+		case '"', '`':
+			var b strings.Builder
+			j := i + 1
+			for ; j < len(code) && code[j] != c; j++ {
+				if c == '"' && code[j] == '\\' && j+1 < len(code) && code[j+1] == '"' {
+					j++
+				}
+				b.WriteByte(code[j])
+			}
+			args = append(args, b.String())
+			i = j + 1
+		default:
+			j := i
+			for j < len(code) && code[j] != ' ' && code[j] != '\t' {
+				j++
+			}
+			args = append(args, code[i:j])
+			i = j
+		}
+	}
+	return args
+}
+
+// caddyURIRegexpDropsQuery runs a `request>uri regexp <pattern>
+// <replacement>` rule the way Caddy does (Go's regexp.ReplaceAllString) over
+// probe URIs and reports whether nothing of any query survives it. The rule
+// is judged by what it does, not by how it is spelled: `[?].*`, `\?.*$` and
+// `^([^?]*)\?.*` → `$1` all pass, while a rule that rewrites one parameter,
+// keeps the first one, or leaves the keys in place does not. A pattern that
+// does not compile is no redaction at all.
+func caddyURIRegexpDropsQuery(pattern, replacement string) bool {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return false
+	}
+	// Each path is logged with several different queries. A rule that drops
+	// the query maps all of them to one output per path, and that output
+	// holds none of the probe words (parameter names and values alike).
+	queries := []string{
+		"zqsender=zqalice%40zqclient.example&zqsubject=zqinvoice+zqtotals&zqrun=1",
+		"zqs3key=zqemails%2Fzq2026%2Fzqobject&zqfilename=zqreport.pdf",
+		"zqticket=zqtkt_0123456789abcdef",
+		"zqa=1?zqb=2&&zqc=%3Fzqd&zqe",
+		"zqkeywords=zqone,zqtwo&zqdatefrom=2026-06-01&zqsearchjob=zq0123abcd#zqfrag",
+		"zqonly",
+		"=zqvalue",
+	}
+	for _, path := range []string{"/", "/email", "/attachment", "/outbox", "/api/v1/download", "/auth/callback", "/a/b.c"} {
+		first := ""
+		for i, q := range queries {
+			out := re.ReplaceAllString(path+"?"+q, replacement)
+			if strings.Contains(out, "zq") || !strings.HasPrefix(out, path) {
+				return false
+			}
+			if i == 0 {
+				first = out
+			} else if out != first {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // caddySiteHost finds the installed Explorer site block the way bootstrap
