@@ -81,8 +81,15 @@ Two guardrails come with that design:
 - Spans wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (default 62) fall back to
   listing the root prefix, because at some width many narrow LISTs stop
   beating one broad one.
-- Objects are still filtered by `LastModified` against the requested windows,
-  so a message filed under an unexpected prefix cannot leak into a result set.
+- A day partition is authoritative: a message filed under
+  `emails/2024/03/10/` is found by a search for 2024-03-10 whatever its S3
+  `LastModified` says, so mail that was migrated, restored or copied into the
+  bucket later is found under the day it is filed. `LastModified` decides
+  only where the key cannot: with no date format, on the root-prefix
+  fallback above, and for a format that does not name one calendar day:
+  a coarser one (`%Y/%m/`) or one that repeats (`%j/`, `%m/%d/`). A
+  format names a day when it has `%Y` and either `%j` or a month and a day.
+  The time shown on a result row is still `LastModified`.
 
 Headers for each candidate are then read with a ranged `GET` of
 `EMAIL_HEADER_FETCH_BYTES` bytes (default 64 KB) — enough for the header

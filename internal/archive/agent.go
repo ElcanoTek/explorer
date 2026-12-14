@@ -259,12 +259,17 @@ type scanPrefix struct {
 	day    time.Time
 }
 
-// dayUnique reports whether prefix p, formatted for day d, differs from the
-// prefixes of the neighbouring days and of the same day a week, a month and
-// a year earlier: a daily format that does not repeat (%A/, %d/ or %m/%d/
-// do) is the only one whose prefix places its objects.
+// dayUnique reports whether prefix p, formatted for day d, places its
+// objects on d and no other day. The format must name one calendar day
+// (namesOneDay); a format that repeats (%A/, %d/, %m/%d/, %j/) or is coarser
+// than a day (%Y/%m/) never does. The comparison with the neighbouring days
+// and the same day a week, a month and a year earlier stays as a second
+// check on the formatted result.
 func (in *Inbox) dayUnique(p string, d time.Time) bool {
 	f := in.s.DatePrefixFormat
+	if !namesOneDay(f) {
+		return false
+	}
 	for _, other := range []time.Time{d.AddDate(0, 0, -1), d.AddDate(0, 0, 1), d.AddDate(0, 0, -7), d.AddDate(0, -1, 0), d.AddDate(-1, 0, 0)} {
 		if Strftime(f, other) == p {
 			return false

@@ -77,6 +77,34 @@ func Strftime(format string, t time.Time) string {
 	return b.String()
 }
 
+// namesOneDay reports whether a date format identifies a single calendar
+// day: it carries the four-digit year (%Y) and either the day of the year
+// (%j) or both a month (%m, %b, %B) and a day of the month (%d, %e). Only
+// then can a prefix speak for one day. Anything less repeats (%j/ every
+// year, %m/%d/ every year, %d/ every month, %A/ every week) or covers
+// several days (%Y/%m/), and a format with only the two-digit year (%y)
+// repeats every century, so it is not trusted either.
+func namesOneDay(format string) bool {
+	var year, month, dayOfMonth, dayOfYear bool
+	for i := 0; i+1 < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		i++ // the directive; "%%" is a literal percent sign and is skipped whole
+		switch format[i] {
+		case 'Y':
+			year = true
+		case 'm', 'b', 'B':
+			month = true
+		case 'd', 'e':
+			dayOfMonth = true
+		case 'j':
+			dayOfYear = true
+		}
+	}
+	return year && (dayOfYear || (month && dayOfMonth))
+}
+
 // BuildSearchPrefixes expands a date span into one key prefix per day,
 // newest first, so a search lists only the partitions it needs. Without a
 // date format, or for a span wider than maxDays, it falls back to listing
@@ -103,8 +131,66 @@ func BuildSearchPrefixes(prefix, dateFormat string, maxDays int, from, to time.T
 // window is one date range as an inclusive instant span in UTC.
 type window struct{ start, end time.Time }
 
-func (in *Inbox) windowsAndPrefixes(ranges []DateRange) ([]window, []string) {
-	return windowsAndPrefixes(in.s.Prefix, in.s.DatePrefixFormat, in.s.MaxDatePrefixDays, ranges)
+// rangePrefixes is what the UI searches (ViewPage, Search, SearchFuzzy)
+// list for ranges, and how each listed object is placed in time.
+//
+// A day partition is authoritative for the day it names: an object listed
+// under emails/2024/03/10/ belongs to 2024-03-10 whatever its LastModified
+// says, because a migration, a restore or a copy made just after midnight
+// rewrites LastModified and never the key. Such a prefix has its day set and
+// its objects are taken without a second check (the ranges are whole days,
+// so the day is always covered in full).
+//
+// LastModified is the fallback only where the key cannot give a date, and
+// then it is the only test: with no date format (a flat archive), for a
+// range wider than EMAIL_S3_MAX_DATE_PREFIX_DAYS (one listing of the root
+// prefix), and for a format that does not name one calendar day
+// (namesOneDay): a coarser one (%Y/%m/) or a repeating one (%d/, %m/%d/,
+// %j/). Those prefixes have no day. The scan is
+// bounded the same way in both cases: by the prefixes listed.
+func (in *Inbox) rangePrefixes(ranges []DateRange) ([]window, []scanPrefix) {
+	windows := make([]window, 0, len(ranges))
+	var order []string
+	days := map[string]time.Time{} // prefix -> its one day; zero once shared or undated
+	for _, r := range ranges {
+		start, end := Day(r.Start), Day(r.End)
+		if end.Before(start) {
+			start, end = end, start
+		}
+		windows = append(windows, window{start, end.Add(24*time.Hour - time.Microsecond)})
+		prefixes := BuildSearchPrefixes(in.s.Prefix, in.s.DatePrefixFormat, in.s.MaxDatePrefixDays, start, end)
+		// One prefix per day, newest first, unless BuildSearchPrefixes fell
+		// back to the root prefix.
+		perDay := in.s.DatePrefixFormat != "" && len(prefixes) == int(end.Sub(start).Hours()/24)+1
+		for i, p := range prefixes {
+			var d time.Time
+			if perDay {
+				d = end.AddDate(0, 0, -i)
+				if Strftime(in.s.DatePrefixFormat, d) != p || !in.dayUnique(p, d) {
+					d = time.Time{}
+				}
+			}
+			known, listed := days[p]
+			switch {
+			case !listed:
+				order = append(order, p)
+				days[p] = d
+			case !known.Equal(d):
+				days[p] = time.Time{}
+			}
+		}
+	}
+	out := make([]scanPrefix, len(order))
+	for i, p := range order {
+		out[i] = scanPrefix{prefix: p, day: days[p]}
+	}
+	return windows, out
+}
+
+// placed reports whether an object listed under sp belongs to the requested
+// windows: always under a day partition, by LastModified otherwise.
+func placed(obj Object, sp scanPrefix, windows []window) bool {
+	return !sp.day.IsZero() || inWindows(obj.LastModified, windows)
 }
 
 // windowsAndPrefixes turns ranges into instant windows and the deduplicated
