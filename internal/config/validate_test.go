@@ -429,3 +429,28 @@ func TestCheckFilesIgnoresTheCallersEnvironment(t *testing.T) {
 		t.Fatal("a directory with no configuration was accepted")
 	}
 }
+
+// A listen address the socket would refuse must be refused here, where the
+// answer still costs nothing: net.SplitHostPort accepts 127.0.0.1:99999.
+func TestListenAddressPortIsValidated(t *testing.T) {
+	dir := t.TempDir()
+	for _, addr := range []string{"127.0.0.1:8080", "127.0.0.1:1", "127.0.0.1:65535", "[::1]:8080", ":8080", "localhost:8443", "0.0.0.0:80"} {
+		if err := validate(t, with(elcanoEnv(dir), "EXPLORER_LISTEN_ADDR", addr)); err != nil {
+			t.Errorf("%q refused: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{
+		"127.0.0.1:99999", "127.0.0.1:65536", "127.0.0.1:0", "127.0.0.1:00000", "127.0.0.1:-1", "127.0.0.1:+80",
+		"127.0.0.1:http", "127.0.0.1:80a", "127.0.0.1: 80", "127.0.0.1:8080 ", "127.0.0.1:", "127.0.0.1", "8080", "",
+		"127.0.0.1:80:80", "::1:8080", "http://127.0.0.1:8080", "127.0.0.1:99999999999999999999",
+	} {
+		for mode, env := range map[string]map[string]string{
+			"deployment":  with(elcanoEnv(dir), "EXPLORER_LISTEN_ADDR", addr),
+			"development": {"EXPLORER_DEV_MODE": "1", "EXPLORER_LISTEN_ADDR": addr},
+		} {
+			if err := validate(t, env); err == nil || !strings.Contains(err.Error(), "EXPLORER_LISTEN_ADDR must be host:port with a port from 1 to 65535") {
+				t.Errorf("%s, %q: %v", mode, addr, err)
+			}
+		}
+	}
+}

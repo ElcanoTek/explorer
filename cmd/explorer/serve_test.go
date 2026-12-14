@@ -30,7 +30,7 @@ func deployment(t *testing.T, extra string) string {
 		"AWS_REGION=us-east-2\nAWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\nAWS_SESSION_TOKEN=\n" +
 		"AUTH_SIGNING_PUBKEY=" + servePubkey + "\nAUTH_SIGNING_PREVIOUS_PUBKEYS=\nAUTH_LOGIN_URL=https://auth.example.com\n" +
 		"AUTH_COOKIE_NAME=elcano_auth\nAUTH_ALLOW_INSECURE_HTTP=0\nEXPLORER_UI_COOKIE_SECURE=1\n" +
-		"EXPLORER_SESSION_SECRET=" + serveSecret + "\nEXPLORER_LISTEN_ADDR=127.0.0.1:0\n" +
+		"EXPLORER_SESSION_SECRET=" + serveSecret + "\nEXPLORER_LISTEN_ADDR=127.0.0.1:8080\n" +
 		"EXPLORER_API_TOKEN_DB=" + filepath.Join(dir, "state", "api_tokens.db") + "\n" +
 		"EXPLORER_ACCESS_DB=" + filepath.Join(dir, "state", "access.db") + "\n" + extra
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(text), 0o600); err != nil {
@@ -83,6 +83,9 @@ func TestServeRefusesUnsafeConfiguration(t *testing.T) {
 		"central, public URL path":      {central + "EXPLORER_PUBLIC_URL=https://explorer.example.com/app\n", "EXPLORER_PUBLIC_URL must be an HTTPS origin without a path or query"},
 		"central, bad HTTP timeout":     {central + "AUTH_HTTP_TIMEOUT_SECONDS=soon\n", "AUTH_HTTP_TIMEOUT_SECONDS must be a number"},
 		"central, endless HTTP timeout": {central + "AUTH_HTTP_TIMEOUT_SECONDS=600\n", "AUTH_HTTP_TIMEOUT_SECONDS must be between 0 and 60"},
+		"port out of range":             {"EXPLORER_LISTEN_ADDR=127.0.0.1:99999\n", "EXPLORER_LISTEN_ADDR must be host:port with a port from 1 to 65535"},
+		"port zero":                     {"EXPLORER_LISTEN_ADDR=127.0.0.1:0\n", "EXPLORER_LISTEN_ADDR must be host:port with a port from 1 to 65535"},
+		"port not a number":             {"EXPLORER_LISTEN_ADDR=127.0.0.1:http\n", "EXPLORER_LISTEN_ADDR must be host:port with a port from 1 to 65535"},
 		"not a number":                  {"EMAIL_SEARCH_JOB_MAX_SECONDS=soon\n", "EMAIL_SEARCH_JOB_MAX_SECONDS must be an integer"},
 		"out of range":                  {"EMAIL_S3_MAX_DATE_PREFIX_DAYS=0\n", "EMAIL_S3_MAX_DATE_PREFIX_DAYS must be from 1"},
 	} {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/ElcanoTek/explorer/internal/centralauth"
@@ -130,8 +131,8 @@ func (s Settings) validateEverywhere(add addProblem) {
 	if s.SessionIdleSeconds > s.SessionAbsoluteSeconds {
 		add("EXPLORER_SESSION_IDLE_SECONDS may not exceed EXPLORER_SESSION_ABSOLUTE_SECONDS")
 	}
-	if host, port, err := net.SplitHostPort(s.ListenAddr); err != nil || port == "" || strings.ContainsAny(host, " /") {
-		add("EXPLORER_LISTEN_ADDR must be host:port, such as 127.0.0.1:8080")
+	if !listenAddrOK(s.ListenAddr) {
+		add("EXPLORER_LISTEN_ADDR must be host:port with a port from 1 to 65535, such as 127.0.0.1:8080")
 	}
 	if s.AuthMode == "elcano" && !cookieRE.MatchString(s.AuthCookieName) {
 		add("AUTH_COOKIE_NAME must be a cookie name (letters, digits, _ . -)")
@@ -253,6 +254,24 @@ func (s Settings) validateCentral(add addProblem) {
 func ed25519Key(k string) bool {
 	raw, err := base64.StdEncoding.DecodeString(k)
 	return err == nil && len(raw) == 32
+}
+
+// listenAddrOK reports whether addr is something the service can listen on
+// and be found at: host:port with a numeric port from 1 to 65535.
+// net.SplitHostPort alone accepts 127.0.0.1:99999, which only fails when the
+// socket is opened, after a restart has already stopped the running service.
+// Port 0 (any free port) is refused too: the proxy and the health check
+// need to know where the service is.
+func listenAddrOK(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || strings.ContainsAny(host, " /") {
+		return false
+	}
+	if port == "" || len(port) > 5 || strings.Trim(port, "0123456789") != "" {
+		return false // empty, signed, spaced, or a service name
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func distinctBytes(s string) int {
