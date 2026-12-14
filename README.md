@@ -86,7 +86,9 @@ Two guardrails come with that design:
   `LastModified` says, so mail that was migrated, restored or copied into the
   bucket later is found under the day it is filed. `LastModified` decides
   only where the key cannot: with no date format, on the root-prefix
-  fallback above, and for a format that several days share (`%Y/%m/`).
+  fallback above, and for a format that does not name one calendar day:
+  a coarser one (`%Y/%m/`) or one that repeats (`%j/`, `%m/%d/`). A
+  format names a day when it has `%Y` and either `%j` or a month and a day.
   The time shown on a result row is still `LastModified`.
 
 Headers for each candidate are then read with a ranged `GET` of

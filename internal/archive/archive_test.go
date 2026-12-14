@@ -329,6 +329,26 @@ func TestUndatedKeysArePlacedByLastModified(t *testing.T) {
 			ranges: oneDay,
 			keys:   [2]string{"emails/01/a", "emails/01/b"},
 		},
+		"day of year without the year": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%j/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/152/a", "emails/152/b"},
+		},
+		"month and day without the year": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%m/%d/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/06/01/a", "emails/06/01/b"},
+		},
+		"two-digit year": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%y/%m/%d/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/26/06/01/a", "emails/26/06/01/b"},
+		},
+		"weekday": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%A/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/Monday/a", "emails/Monday/b"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := map[string]string{"EMAIL_S3_BUCKET": "test-bucket"}
@@ -346,6 +366,56 @@ func TestUndatedKeysArePlacedByLastModified(t *testing.T) {
 				t.Fatalf("got %v", got)
 			}
 		})
+	}
+}
+
+// A prefix that comes round again is not a date. 2024-03-10 is day 070 of
+// a leap year; 2023-03-11 is day 070 too, and no neighbouring day, nor the
+// same date a week, a month or a year earlier, formats to 070, so comparing
+// samples cannot see the repeat. Only the format can.
+func TestRepeatingDayOfYearPrefixIsNotAuthoritative(t *testing.T) {
+	searched := time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC)
+	for _, format := range []string{"emails/%j/", "emails/%m/%d/"} {
+		s, err := config.FromEnv(map[string]string{"EMAIL_S3_BUCKET": "test-bucket", "EMAIL_S3_DATE_PREFIX_FORMAT": format})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := Strftime(format, searched)
+		fake := newFake(map[string][]byte{prefix + "this-year": fixture(t, "hello.eml"), prefix + "another-year": fixture(t, "hello.eml")})
+		fake.setModified(prefix+"this-year", searched.Add(9*time.Hour))
+		fake.setModified(prefix+"another-year", time.Date(2023, 3, 11, 9, 0, 0, 0, time.UTC))
+		if got := searchAll(t, New(fake, s), []DateRange{{Start: searched, End: searched}}); !reflect.DeepEqual(got, []string{prefix + "this-year"}) {
+			t.Errorf("%s: got %v", format, got)
+		}
+	}
+}
+
+// With the year in it, the day of the year is a date like any other.
+func TestYearAndDayOfYearPrefixIsAuthoritative(t *testing.T) {
+	s, err := config.FromEnv(map[string]string{"EMAIL_S3_BUCKET": "test-bucket", "EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%Y/%j/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	searched := time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC)
+	fake := newFake(map[string][]byte{"emails/2024/070/migrated": fixture(t, "hello.eml"), "emails/2023/070/other": fixture(t, "hello.eml")})
+	fake.setModified("emails/2024/070/migrated", time.Date(2026, 5, 5, 9, 0, 0, 0, time.UTC))
+	if got := searchAll(t, New(fake, s), []DateRange{{Start: searched, End: searched}}); !reflect.DeepEqual(got, []string{"emails/2024/070/migrated"}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestNamesOneDay(t *testing.T) {
+	for format, want := range map[string]bool{
+		"emails/%Y/%m/%d/": true, "emails/%Y-%m-%d/": true, "%Y%m%d/": true, "emails/%Y/%j/": true,
+		"emails/%Y/%b/%e/": true, "emails/%Y/%B/%d/": true, "%d/%m/%Y/": true, "e/%%/%Y/%m/%d/": true,
+		"": false, "emails/": false, "emails/%Y/": false, "emails/%Y/%m/": false, "emails/%Y/%d/": false,
+		"emails/%j/": false, "emails/%m/%d/": false, "emails/%d/": false, "emails/%A/": false,
+		"emails/%y/%m/%d/": false, "emails/%y/%j/": false, "emails/%Y/%u/": false,
+		"emails/%%Y/%m/%d/": false, "emails/%Y/%%j/": false, "emails/%Y/%m/%": false,
+	} {
+		if got := namesOneDay(format); got != want {
+			t.Errorf("namesOneDay(%q) = %v, want %v", format, got, want)
+		}
 	}
 }
 

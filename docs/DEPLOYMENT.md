@@ -761,7 +761,9 @@ time, so migrated mail lists with the copy time.
 
 **`LastModified`** is the test only where the key gives no day: with no date
 format, for a range wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (the root
-LIST), and for a format several days share (such as `%Y/%m/`). In those
+LIST), and for a format that does not name one calendar day: a coarser one
+(`%Y/%m/`) or one that repeats (`%j/`, `%m/%d/`, `%y/%m/%d/`). A format
+names a day when it has `%Y` and either `%j` or a month and a day. In those
 cases a bulk-copied archive is found under its copy date, not the mail date;
 partition it by day to search by mail date.
 

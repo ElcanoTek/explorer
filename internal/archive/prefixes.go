@@ -77,6 +77,34 @@ func Strftime(format string, t time.Time) string {
 	return b.String()
 }
 
+// namesOneDay reports whether a date format identifies a single calendar
+// day: it carries the four-digit year (%Y) and either the day of the year
+// (%j) or both a month (%m, %b, %B) and a day of the month (%d, %e). Only
+// then can a prefix speak for one day. Anything less repeats (%j/ every
+// year, %m/%d/ every year, %d/ every month, %A/ every week) or covers
+// several days (%Y/%m/), and a format with only the two-digit year (%y)
+// repeats every century, so it is not trusted either.
+func namesOneDay(format string) bool {
+	var year, month, dayOfMonth, dayOfYear bool
+	for i := 0; i+1 < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		i++ // the directive; "%%" is a literal percent sign and is skipped whole
+		switch format[i] {
+		case 'Y':
+			year = true
+		case 'm', 'b', 'B':
+			month = true
+		case 'd', 'e':
+			dayOfMonth = true
+		case 'j':
+			dayOfYear = true
+		}
+	}
+	return year && (dayOfYear || (month && dayOfMonth))
+}
+
 // BuildSearchPrefixes expands a date span into one key prefix per day,
 // newest first, so a search lists only the partitions it needs. Without a
 // date format, or for a span wider than maxDays, it falls back to listing
@@ -116,8 +144,9 @@ type window struct{ start, end time.Time }
 // LastModified is the fallback only where the key cannot give a date, and
 // then it is the only test: with no date format (a flat archive), for a
 // range wider than EMAIL_S3_MAX_DATE_PREFIX_DAYS (one listing of the root
-// prefix), and for a format whose prefix is shared by several days (%Y/%m/,
-// or a repeating one such as %d/). Those prefixes have no day. The scan is
+// prefix), and for a format that does not name one calendar day
+// (namesOneDay): a coarser one (%Y/%m/) or a repeating one (%d/, %m/%d/,
+// %j/). Those prefixes have no day. The scan is
 // bounded the same way in both cases: by the prefixes listed.
 func (in *Inbox) rangePrefixes(ranges []DateRange) ([]window, []scanPrefix) {
 	windows := make([]window, 0, len(ranges))
