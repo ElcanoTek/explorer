@@ -27,8 +27,10 @@ cd explorer
 make build
 ```
 
-Copy `.env.example` to `.env` if you want to run the app (`./explorer
-serve`; set `EXPLORER_UI_COOKIE_SECURE=0` for plain-HTTP development).
+Copy `.env.example` to `.env` if you want to run the app (`make run`, or
+`EXPLORER_DEV_MODE=1 ./explorer serve`; set `EXPLORER_UI_COOKIE_SECURE=0`
+for plain-HTTP development). Without `EXPLORER_DEV_MODE=1` the service
+applies the deployment checks and refuses development defaults.
 **Never commit a dotenv file** — every `.env*` variant except `.env.example`
 is gitignored, and a real one has been committed here before.
 

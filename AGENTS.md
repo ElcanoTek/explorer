@@ -203,6 +203,14 @@ in ElcanoTek/flag, not patched here.
 - **Auth fails closed**: every verifier failure path in `internal/auth` /
   `internal/centralauth` returns "logged out" (nil / an error), never a
   partial identity.
+- **Startup fails closed**: `config.Settings.Validate` is the gate `explorer
+  serve` passes before it opens a socket (exit 78; the unit does not restart
+  on it), and `update`, `restart`, `start`, `provision` and `bootstrap` ask
+  it (`Paths.CheckConfig`) before touching the running service. Development
+  defaults (no bucket, the placeholder session secret, no signing key,
+  non-Secure cookies) need the explicit `EXPLORER_DEV_MODE=1`. Problems name
+  the setting and the rule, never a value. A new load-bearing setting gets a
+  rule there and a row in docs/DEPLOYMENT.md "Startup validation".
 - **Install trust boundary**: root owns the checkout, `/opt/explorer`, the
   binary and the build cache; the service user owns only the dotenv files and
   `/var/lib/explorer`. Root builds only from a checkout it has verified to be

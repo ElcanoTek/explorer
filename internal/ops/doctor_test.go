@@ -21,8 +21,11 @@ import (
 
 const validPubkey = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
+// testSessionSecret looks like `openssl rand -hex 32`.
+const testSessionSecret = "5f1c0e9a7b3d4426819fa0c2de7b6453a1f09e8d7c6b5a4938271605f4e3d2c1"
+
 func healthyDotenv() string {
-	return "EXPLORER_SESSION_SECRET=" + strings.Repeat("a", 40) + "\n" +
+	return "EXPLORER_SESSION_SECRET=" + testSessionSecret + "\n" +
 		"EXPLORER_AUTH_MODE=elcano\n" +
 		"AUTH_SIGNING_PUBKEY=" + validPubkey + "\n" +
 		"EMAIL_S3_BUCKET=archive\n"
@@ -195,7 +198,7 @@ func TestDoctorEnvFilePermissions(t *testing.T) {
 }
 
 func TestDoctorSessionSecretReportedOnce(t *testing.T) {
-	text := strings.Replace(healthyDotenv(), strings.Repeat("a", 40), "short", 1)
+	text := strings.Replace(healthyDotenv(), testSessionSecret, "short", 1)
 	fx := newDoctorFixture(t, text)
 	checks := fx.d.Diagnose(context.Background())
 	n := 0

@@ -200,6 +200,9 @@ func provision(ctx context.Context, u *ui, r Runner, p Paths, o provisionOpts, p
 	if o.restart {
 		if r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"list-unit-files", p.Service}, Timeout: 30 * time.Second}).Code == 0 {
 			u.stepf("Restarting %s", p.Service)
+			if !configAccepted(u, p, "the bundle was merged but nothing was restarted") {
+				return errors.New("provision merged the bundle, but the resulting configuration would be refused at startup")
+			}
 			if r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"restart", p.Service}, Timeout: 2 * time.Minute}).Code == 0 {
 				u.okf("%s restarted", p.Service)
 			} else {

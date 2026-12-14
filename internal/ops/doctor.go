@@ -376,11 +376,7 @@ func (d *doctor) checkConfiguration(merged map[string]string, dotenvOK bool) {
 	if !dotenvOK {
 		return
 	}
-	if len(merged["EXPLORER_SESSION_SECRET"]) < 32 {
-		d.add("session-secret", false, "", "EXPLORER_SESSION_SECRET is shorter than 32 bytes — generate a longer one: openssl rand -hex 32, then: explorer env edit && explorer restart", false)
-	} else {
-		d.add("session-secret", true, "session secret >= 32 chars", "", false)
-	}
+	d.checkStartup(merged)
 	d.add("s3-archive", merged["EMAIL_S3_BUCKET"] != "", "EMAIL_S3_BUCKET set",
 		"EMAIL_S3_BUCKET unset — every S3-backed feature errors; set it with: explorer env edit && explorer restart", true)
 	key, secret := merged["AWS_ACCESS_KEY_ID"] != "", merged["AWS_SECRET_ACCESS_KEY"] != ""
@@ -410,6 +406,46 @@ func (d *doctor) checkConfiguration(merged map[string]string, dotenvOK bool) {
 			}
 			d.add("access-db", owner == d.p.AppUser, db+" "+owner+"-owned 0600", db+" must be owned by "+d.p.AppUser+": chown "+d.p.AppUser+": "+db, true)
 		}
+	}
+}
+
+// checkStartup reports the verdict `explorer serve` itself would reach
+// (config.Validate), so doctor and a restart can never disagree about what
+// is acceptable. The session secret keeps its own check; everything else
+// is startup-config.
+func (d *doctor) checkStartup(merged map[string]string) {
+	secretProblem := ""
+	if len(merged["EXPLORER_SESSION_SECRET"]) < 32 {
+		secretProblem = "EXPLORER_SESSION_SECRET is shorter than 32 bytes — generate a longer one: openssl rand -hex 32"
+	}
+	if settings, err := config.FromEnv(merged); err == nil {
+		var rest []string
+		var problems config.ValidationErrors
+		if verr := settings.Validate(); errors.As(verr, &problems) {
+			for _, problem := range problems {
+				if strings.HasPrefix(problem, "EXPLORER_SESSION_SECRET") {
+					if secretProblem == "" {
+						secretProblem = problem
+					}
+					continue
+				}
+				rest = append(rest, problem)
+			}
+		}
+		detail := ""
+		if len(rest) > 0 {
+			detail = "the service will refuse to start: " + strings.Join(rest, "; ") + " — fix with: explorer env edit && explorer restart"
+		}
+		d.add("startup-config", len(rest) == 0, "the service accepts this configuration at startup", detail, false)
+		if settings.DevMode {
+			d.add("dev-mode", false, "", "EXPLORER_DEV_MODE is on: deployment configuration checks are skipped. "+
+				"Remove it on any host that serves real mail, then: explorer restart", false)
+		}
+	}
+	if secretProblem != "" {
+		d.add("session-secret", false, "", secretProblem+", then: explorer env edit && explorer restart", false)
+	} else {
+		d.add("session-secret", true, "session secret >= 32 chars", "", false)
 	}
 }
 
