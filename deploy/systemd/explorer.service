@@ -13,6 +13,8 @@ Environment=EXPLORER_APP_DIR=/opt/explorer
 ExecStart=/opt/explorer/bin/explorer serve
 Restart=always
 RestartSec=5
+# 78 (EX_CONFIG): the configuration was refused. Restarting cannot fix that.
+RestartPreventExitStatus=78
 TimeoutStopSec=20
 StateDirectory=explorer
 StateDirectoryMode=0700

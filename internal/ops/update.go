@@ -717,6 +717,12 @@ func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (
 	if err := RequireTrustedPath(filepath.Dir(p.AppDir)); err != nil {
 		return err
 	}
+	// This is the new version judging the configuration it is about to be
+	// started with, before the running service is stopped: a setting the
+	// new version refuses leaves the old one serving.
+	if !configAccepted(u, p, "nothing was changed; the running version is still serving") {
+		return errors.New("update stopped: the configuration would be refused by the new version")
+	}
 
 	backup, err := newStaging(p, ".explorer-backup.")
 	if err != nil {

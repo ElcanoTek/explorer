@@ -57,8 +57,10 @@ vulncheck:
 
 # Local development server: reads ./.env (copy .env.example). Development
 # only: plain HTTP needs EXPLORER_UI_COOKIE_SECURE=0.
+# Local development: EXPLORER_DEV_MODE relaxes the deployment configuration
+# checks (a value in .env still wins over this one).
 run: build
-	./explorer serve
+	EXPLORER_DEV_MODE=1 ./explorer serve
 
 ci: stack-check vet lint test-race test-js vulncheck
 

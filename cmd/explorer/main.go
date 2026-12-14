@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -35,11 +36,16 @@ func run(argv []string) int {
 	switch argv[0] {
 	case "serve":
 		if len(argv) > 1 {
-			if argv[1] == "-h" || argv[1] == "--help" {
-				fmt.Println("usage: explorer serve   (configuration comes from the environment and .env files)")
+			switch {
+			case argv[1] == "-h" || argv[1] == "--help":
+				fmt.Println("usage: explorer serve [--check-config]\n" +
+					"  Configuration comes from the environment and .env files.\n" +
+					"  --check-config   validate it as a start would, print the verdict, and exit")
 				return 0
+			case argv[1] == "--check-config" && len(argv) == 2:
+				return checkConfig(os.Stdout, os.Stderr)
 			}
-			fmt.Fprintf(os.Stderr, "explorer serve takes no arguments (got %q)\n", argv[1:])
+			fmt.Fprintf(os.Stderr, "explorer serve takes no arguments but --check-config (got %q)\n", argv[1:])
 			return 2
 		}
 		return serve()
@@ -55,12 +61,61 @@ func run(argv []string) int {
 	}
 }
 
+// loadSettings reads and validates the configuration `explorer serve` runs
+// with. Any error means the service must not start; none of its text
+// carries a configured value (config.ValidationErrors).
+func loadSettings(appDir string) (config.Settings, map[string]string, error) {
+	settings, env, err := config.Load(appDir)
+	if err != nil {
+		return settings, env, err
+	}
+	return settings, env, settings.Validate()
+}
+
+// checkConfig is `explorer serve --check-config`: the verdict a start would
+// reach, one problem per line, without opening a socket or touching S3.
+func checkConfig(stdout, stderr io.Writer) int {
+	settings, _, err := loadSettings(config.AppDir())
+	if err != nil {
+		fmt.Fprintln(stderr, "explorer: configuration refused; the service would not start:")
+		var problems config.ValidationErrors
+		if errors.As(err, &problems) {
+			for _, p := range problems {
+				fmt.Fprintln(stderr, "  - "+p)
+			}
+		} else {
+			fmt.Fprintln(stderr, "  - "+err.Error())
+		}
+		return config.ExitConfig
+	}
+	mode := "deployment checks passed"
+	if settings.DevMode {
+		mode = "DEVELOPMENT MODE (EXPLORER_DEV_MODE): deployment checks skipped"
+	}
+	fmt.Fprintf(stdout, "configuration ok (auth mode %s; %s)\n", settings.AuthMode, mode)
+	return 0
+}
+
 func serve() int {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	settings, env, err := config.Load(config.AppDir())
+	settings, env, err := loadSettings(config.AppDir())
 	if err != nil {
-		slog.Error("configuration", "err", err)
-		return 1
+		// Fail closed: a deployment that has not said which bucket, which
+		// signing key or which session secret to use does not get a
+		// half-working service. The problems name settings, never values.
+		var problems config.ValidationErrors
+		if errors.As(err, &problems) {
+			for _, p := range problems {
+				slog.Error("configuration refused", "problem", p)
+			}
+		} else {
+			slog.Error("configuration refused", "err", err)
+		}
+		slog.Error("startup refused: fix the configuration (explorer env edit), then: explorer restart")
+		return config.ExitConfig
+	}
+	if settings.DevMode {
+		slog.Warn("DEVELOPMENT MODE (EXPLORER_DEV_MODE): deployment configuration checks are skipped; never run this way on a host that serves real mail")
 	}
 	// Export the layered dotenv values, as the Python service's load_dotenv
 	// did, so the AWS SDK's own settings (AWS_PROFILE, AWS_ENDPOINT_URL_S3,

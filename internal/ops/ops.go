@@ -23,7 +23,34 @@ import (
 	"syscall"
 
 	"golang.org/x/term"
+
+	"github.com/ElcanoTek/explorer/internal/config"
 )
+
+// configAccepted reports whether the service would start with the
+// configuration in the app directory. When it would not, every problem is
+// printed (settings and rules, never values) with what was left untouched
+// and how to fix it.
+func configAccepted(u *ui, p Paths, untouched string) bool {
+	if p.CheckConfig == nil {
+		return true
+	}
+	err := p.CheckConfig(p.AppDir)
+	if err == nil {
+		return true
+	}
+	u.fail("the configuration in " + p.AppDir + " would be refused at startup:")
+	var problems config.ValidationErrors
+	if errors.As(err, &problems) {
+		for _, problem := range problems {
+			u.warnf("    • %s", problem)
+		}
+	} else {
+		u.warnf("    • %v", err)
+	}
+	u.warnf("%s. Fix it with: explorer env edit   (check with: explorer doctor)", untouched)
+	return false
+}
 
 // Usage is the operator help text printed by `explorer help`.
 const Usage = `explorer — email-archive service operator CLI
@@ -98,6 +125,13 @@ func Run(argv []string) int {
 	case "start", "stop", "restart", "status":
 		if code, done := elevate(verb, args); done {
 			return code
+		}
+		if verb == "start" || verb == "restart" {
+			// Ask before stopping anything: a restart into a configuration
+			// the service refuses would only take the running one down.
+			if !configAccepted(u, p, "nothing was restarted; the service is as it was") {
+				return config.ExitConfig
+			}
 		}
 		return r.Interactive(ctx, Cmd{Name: "systemctl", Args: []string{verb, p.Service}})
 	case "logs":

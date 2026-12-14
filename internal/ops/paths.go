@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+
+	"github.com/ElcanoTek/explorer/internal/config"
 )
 
 // Paths is every location the operator tooling touches. Each is overridable
@@ -27,6 +29,11 @@ type Paths struct {
 	HealthAttempts int    // EXPLORER_HEALTH_ATTEMPTS
 	Service        string // EXPLORER_SERVICE
 	Caddyfile      string // EXPLORER_CADDYFILE
+	// CheckConfig answers "would the service start with the configuration
+	// in appDir?" (config.CheckFiles). Update, restart, provision and
+	// bootstrap ask before they stop or restart the service. Nil skips the
+	// question (tests of the file mechanics).
+	CheckConfig func(appDir string) error
 }
 
 func envOr(def string, names ...string) string {
@@ -59,6 +66,7 @@ func PathsFromEnv() Paths {
 		HealthAttempts: attempts,
 		Service:        envOr("explorer.service", "EXPLORER_SERVICE"),
 		Caddyfile:      envOr("/etc/caddy/Caddyfile", "EXPLORER_CADDYFILE"),
+		CheckConfig:    config.CheckFiles,
 	}
 }
 

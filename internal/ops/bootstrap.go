@@ -497,15 +497,22 @@ func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) 
 
 	u.stepf("6/7  Starting explorer")
 	r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"enable", p.Service}, Timeout: time.Minute})
-	if res := r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"restart", p.Service}, Timeout: 2 * time.Minute}); res.Code != 0 {
-		u.warnf("systemctl restart %s failed — check: explorer logs", p.Service)
+	// Values left blank "to fill in later" mean the service is installed but
+	// not started: it refuses an incomplete configuration rather than
+	// running half-configured.
+	if !configAccepted(u, p, "explorer is installed and enabled but was not started") {
+		u.warnf("When the settings above are filled in: explorer restart")
 	} else {
-		u.okf("%s restarted", p.Service)
-	}
-	if healthy(ctx, p.HealthURL, 15) {
-		u.okf("health check /health → 200")
-	} else {
-		u.warnf("explorer didn't answer /health in 15s — check: explorer logs")
+		if res := r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"restart", p.Service}, Timeout: 2 * time.Minute}); res.Code != 0 {
+			u.warnf("systemctl restart %s failed — check: explorer logs", p.Service)
+		} else {
+			u.okf("%s restarted", p.Service)
+		}
+		if healthy(ctx, p.HealthURL, 15) {
+			u.okf("health check /health → 200")
+		} else {
+			u.warnf("explorer didn't answer /health in 15s — check: explorer logs")
+		}
 	}
 
 	u.stepf("7/7  Reverse proxy / TLS")

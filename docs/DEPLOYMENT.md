@@ -219,6 +219,51 @@ in the process environment (a systemd `Environment=` line) beat `.env.shared`
 but lose to `.env`. The merged values are exported to the process, so AWS SDK
 settings such as `AWS_PROFILE` or `AWS_ENDPOINT_URL_S3` work from `.env` too.
 
+### Startup validation
+
+`explorer serve` checks its configuration before it opens a socket and
+**refuses to start** (exit status 78) rather than run half-configured. The
+journal gets one `configuration refused` line per problem. Each names the
+setting and the rule and never the value, so no secret, key or credential is
+logged. The unit has `RestartPreventExitStatus=78`: systemd does not
+restart-loop a service whose configuration needs an operator.
+
+```bash
+sudo -u explorer /opt/explorer/bin/explorer serve --check-config   # the verdict, without starting
+sudo explorer doctor                                               # the same problems, as `startup-config`
+```
+
+A deployment must pass all of these:
+
+| Area | Rule |
+|---|---|
+| Auth mode | `EXPLORER_AUTH_MODE` is `elcano` or `central`. |
+| Elcano mode | `AUTH_SIGNING_PUBKEY` (and any `AUTH_SIGNING_PREVIOUS_PUBKEYS`) is a base64 32-byte Ed25519 key; `AUTH_LOGIN_URL` is `https://`. |
+| Central mode | Everything the central provider refuses when the service builds it, from the auth client's own validators: `AUTH_SIGNING_PUBKEY` is a base64 32-byte Ed25519 key; `AUTH_ISSUER_URL` and `EXPLORER_PUBLIC_URL` are HTTPS origins with no path, query or credentials; `AUTH_CLIENT_ID` is 1–128 characters without `:`; `AUTH_CLIENT_SECRET` is 32 bytes to 256 characters without `:`; `AUTH_HTTP_TIMEOUT_SECONDS` is a number above 0 and at most 60. Also: `EXPLORER_AUTH_COOKIE_SECURE` is on, and `EXPLORER_ACCESS_DB` is an absolute path whose directory is not a link and not writable by group or others, and whose file (once it exists) is not readable by others. These client rules apply in development mode too. |
+| Session | `EXPLORER_SESSION_SECRET` is set, not a placeholder, at least 32 bytes and not a repeated pattern; `EXPLORER_UI_COOKIE_SECURE` is on; `AUTH_ALLOW_INSECURE_HTTP` is off. |
+| S3 | `EMAIL_S3_BUCKET` is a real bucket name, not an example; `EMAIL_S3_PREFIX` is not empty and `EMAIL_S3_DATE_PREFIX_FORMAT` starts with a literal prefix (unless `EMAIL_S3_ALLOW_WHOLE_BUCKET=1`); `AWS_REGION` is a region name. |
+| Credentials | Either both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (static keys) or neither (the AWS credential chain: instance role, `AWS_PROFILE`). One without the other is refused, as is a session token without the pair. |
+| Token database | `EXPLORER_API_TOKEN_DB` passes the same location rules as the access database. |
+| Numbers | Search days and body-search days 1–3660; header bytes 512–16 MiB; search job and API seconds 1–3600; session lifetimes 60 s–400 days with idle ≤ absolute. |
+
+`EMAIL_S3_DATE_PREFIX_FORMAT` may still be empty (no per-day partitions);
+the prefix then bounds the archive on its own.
+
+**Before a restart.** `explorer update` (the new version judges the
+configuration before the running one is stopped), `explorer restart`,
+`explorer start` and `explorer provision` run the same check first. If the
+configuration would be refused they print the problems and change nothing,
+so the version that is running keeps serving. `explorer bootstrap` installs
+and enables the service but does not start it while values left "to fill in
+later" are missing.
+
+**Development mode.** `EXPLORER_DEV_MODE=1` relaxes the deployment rules
+(bucket, prefix, session secret, signing key, HTTPS and `Secure` cookies) so
+`explorer serve` runs on a laptop with nothing configured. The auth-mode,
+credential-pair and number rules still apply. The service logs a warning at
+startup and `explorer doctor` fails `dev-mode` while it is on. Never set it
+on a host that serves real mail.
+
 ### Authentication
 
 | Variable | Required | Default | Purpose |
@@ -327,8 +372,9 @@ has been verified and your retention policy allows its secure disposal.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding SES-written MIME objects. Empty ⇒ the service starts, but every search shows "EMAIL_S3_BUCKET is not set". |
-| `EMAIL_S3_PREFIX` | no | `emails/` | Archive prefix. Also a security boundary: `is_allowed_s3_key` refuses any key not under it (or under the literal head of the date format). Keep the trailing slash. |
+| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding SES-written MIME objects. Empty, an example value (`my-email-archive`, `victoria-email-inbox`) or not a bucket name ⇒ the service refuses to start. |
+| `EMAIL_S3_PREFIX` | no | `emails/` | Archive prefix. Also a security boundary: `is_allowed_s3_key` refuses any key not under it (or under the literal head of the date format). Keep the trailing slash. Empty ⇒ the service refuses to start, because the boundary would be the whole bucket. |
+| `EMAIL_S3_ALLOW_WHOLE_BUCKET` | no | `0` | Set to `1` only when the mail really is at the bucket root: it says an empty `EMAIL_S3_PREFIX` is intended. |
 | `EMAIL_S3_DATE_PREFIX_FORMAT` | no | `emails/%Y/%m/%d/` | `strftime` pattern expanded to one prefix per day of the requested range. Must be a *key prefix* — normally starts with `EMAIL_S3_PREFIX` and ends with `/`. Empty string disables per-day scanning and lists the whole prefix on every search. |
 | `EMAIL_S3_MAX_DATE_PREFIX_DAYS` | no | `62` | Widest span still expanded per day. Wider spans fall back to one LIST of the root prefix, and also cap what the UI accepts in one search. |
 | `EMAIL_S3_MAX_BODY_SEARCH_DAYS` | no | `14` | Extra cap for a fuzzy search with **Body** ticked, which downloads whole objects instead of header ranges. |
@@ -401,8 +447,8 @@ bounds the transfer.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `EXPLORER_SESSION_SECRET` | central: **required**; Elcano: strongly recommended | `explorer-dev-session-secret` | Signs central login state/PKCE data and the `explorer_ui` cookie holding a per-browser `search_owner_id`. Central mode refuses the placeholder. Bootstrap generates one; to rotate: |
-| `EXPLORER_UI_COOKIE_SECURE` | no | `1` | Adds `Secure` to `explorer_ui`. Keep enabled behind production HTTPS. |
+| `EXPLORER_SESSION_SECRET` | **required** | `explorer-dev-session-secret` (refused) | Signs central login state/PKCE data and the `explorer_ui` cookie holding a per-browser `search_owner_id`. Startup refuses an empty one, the placeholder, one under 32 bytes or one that is plainly not random. Bootstrap generates one; to rotate: |
+| `EXPLORER_UI_COOKIE_SECURE` | no | `1` | Adds `Secure` to `explorer_ui`. Startup refuses `0` outside development mode. |
 
 ```bash
 openssl rand -hex 32
@@ -707,7 +753,11 @@ echo y | sudo explorer update               # also works over a non-interactive 
 sudo EXPLORER_UPDATE_YES=1 explorer update
 ```
 
-The update is **staged and automatically rolled back**. It first verifies
+The update is **staged and automatically rolled back**. Before it stops the
+running service, the new version checks the configuration in
+`/opt/explorer` against its own [startup rules](#startup-validation); if it
+would refuse to start, the update stops there with the list of problems and
+nothing is changed. It first verifies
 that `/opt/explorer-src`, all of its ancestors and every file inside it are
 root-owned, not group/other-writable and symlink-free, and takes
 `/run/lock/explorer-update.lock` so two updates cannot interleave. Do not run
@@ -951,11 +1001,15 @@ sudo explorer logs -n 100
 - `203/EXEC` — the binary is not executable by the unit, typically an
   SELinux label. Re-run `sudo explorer rebuild` (it stages beside
   `/opt/explorer` and runs `restorecon`).
-- `startup refused` in the log — configuration the service will not run
-  with (central mode without `AUTH_SIGNING_PUBKEY`, a placeholder session
-  secret, an `http://` issuer, a short client secret, an unknown
-  `EXPLORER_AUTH_MODE`, a non-numeric setting). The message names the key;
+- `configuration refused` / `startup refused` in the log, exit status 78 —
+  configuration the service will not run with (no bucket or an example one,
+  an empty prefix, no or a malformed `AUTH_SIGNING_PUBKEY`, a placeholder or
+  short session secret, an `http://` issuer, half an AWS key pair, an
+  unknown `EXPLORER_AUTH_MODE`, a non-numeric or out-of-range setting). Each
+  line names the setting; see [Startup validation](#startup-validation).
   `sudo explorer doctor` reports the same problems without restarting.
+  systemd does not retry this exit status: fix the setting, then
+  `sudo explorer restart`.
 - `Address already in use` — something else holds 8080:
   `sudo ss -ltnp | grep 8080`.
 - `open access database` errors — `/var/lib/explorer` is not owned by

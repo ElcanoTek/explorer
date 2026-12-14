@@ -18,8 +18,8 @@ import (
 )
 
 // DevSessionSecret is the placeholder used when EXPLORER_SESSION_SECRET is
-// unset. Central mode refuses to start with it.
-const DevSessionSecret = "explorer-dev-session-secret" //nolint:gosec // G101: a public placeholder that central mode refuses, not a credential.
+// unset. Only development mode (EXPLORER_DEV_MODE=1) starts with it.
+const DevSessionSecret = "explorer-dev-session-secret" //nolint:gosec // G101: a public placeholder that Validate refuses, not a credential.
 
 // MaxMessageBytesCeiling is the most EMAIL_MAX_MESSAGE_BYTES may be set to:
 // a message is parsed in memory, so the bound has to stay a bound. SES
@@ -112,6 +112,15 @@ type Settings struct {
 	SessionAbsoluteSeconds int    // EXPLORER_SESSION_ABSOLUTE_SECONDS
 
 	ListenAddr string // EXPLORER_LISTEN_ADDR (default 127.0.0.1:8080)
+
+	// EXPLORER_DEV_MODE: explicit development mode. Validate then accepts
+	// the built-in development defaults (no bucket, the placeholder session
+	// secret, no signing key, plain-HTTP auth endpoints, non-Secure
+	// cookies). Never set on a host that serves real mail.
+	DevMode bool
+	// EMAIL_S3_ALLOW_WHOLE_BUCKET: the archive really is the whole bucket,
+	// so an empty EMAIL_S3_PREFIX is intended and not an oversight.
+	AllowWholeBucket bool
 }
 
 // Load layers appDir's dotenv files over the process environment and
@@ -205,6 +214,9 @@ func FromEnv(env map[string]string) (Settings, error) {
 		SessionAbsoluteSeconds: num("EXPLORER_SESSION_ABSOLUTE_SECONDS", "86400"),
 
 		ListenAddr: get("EXPLORER_LISTEN_ADDR", "127.0.0.1:8080"),
+
+		DevMode:          Truthy(get("EXPLORER_DEV_MODE", "0")),
+		AllowWholeBucket: Truthy(get("EMAIL_S3_ALLOW_WHOLE_BUCKET", "0")),
 	}
 	if s.SenderAuth == "" {
 		s.SenderAuth = "required"
@@ -261,6 +273,24 @@ func FromEnv(env map[string]string) (Settings, error) {
 		return s, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
 	}
 	return s, nil
+}
+
+// LoadFiles reads the configuration the service will run with from appDir's
+// dotenv files alone: the systemd unit passes the service nothing else, so
+// the environment of whoever runs the check (root, in `explorer update`)
+// must not leak into the verdict.
+func LoadFiles(appDir string) (Settings, error) {
+	return FromEnv(dotenv.Layer(appDir, map[string]string{}))
+}
+
+// CheckFiles is LoadFiles followed by Validate: the question "would the
+// service start with what is in appDir right now?".
+func CheckFiles(appDir string) error {
+	s, err := LoadFiles(appDir)
+	if err != nil {
+		return err
+	}
+	return s.Validate()
 }
 
 // AppDir is where the service reads its dotenv files: EXPLORER_APP_DIR, or

@@ -115,11 +115,16 @@ make build            # ./explorer
 cp .env.example .env
 $EDITOR .env          # bucket, prefix, AWS credentials, authentication mode
 
-./explorer serve      # listens on 127.0.0.1:8080
+./explorer serve --check-config   # says what is missing, without starting
+./explorer serve                  # listens on 127.0.0.1:8080
 ```
 
-Then open <http://127.0.0.1:8080>. For plain-HTTP local development set
-`EXPLORER_UI_COOKIE_SECURE=0`. Elcano mode redirects to its existing
+Then open <http://127.0.0.1:8080>. `explorer serve` **refuses to start** on
+an incomplete or unsafe configuration (no bucket, a placeholder session
+secret, no signing key, non-`Secure` cookies; see
+[Startup validation](docs/DEPLOYMENT.md#startup-validation)). For local
+development only, set `EXPLORER_DEV_MODE=1` to relax those checks, and
+`EXPLORER_UI_COOKIE_SECURE=0` for plain HTTP. Elcano mode redirects to its existing
 magic-link service. Central mode requires its configured public HTTPS origin
 because its app-scoped cookie is always `Secure`. See
 [Authentication](#authentication).
@@ -145,8 +150,10 @@ Neither dotenv file is committed. `.env.example` is the annotated template:
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding the SES-written MIME objects. |
-| `EMAIL_S3_PREFIX` | no | `emails/` | Key prefix for the archive. Doubles as a hard boundary: keys outside it are refused. |
+| `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding the SES-written MIME objects. Startup refuses an empty or example value. |
+| `EMAIL_S3_PREFIX` | no | `emails/` | Key prefix for the archive. Doubles as a hard boundary: keys outside it are refused. Startup refuses an empty one unless `EMAIL_S3_ALLOW_WHOLE_BUCKET=1`. |
+| `EMAIL_S3_ALLOW_WHOLE_BUCKET` | no | `0` | Says the archive really is the whole bucket, so an empty prefix is intended. |
+| `EXPLORER_DEV_MODE` | no | `0` | **Development only.** Relaxes the startup checks a deployment must pass. Never set on a host that serves real mail; `explorer doctor` fails while it is on. |
 | `EMAIL_S3_DATE_PREFIX_FORMAT` | no | `emails/%Y/%m/%d/` | `strftime` pattern for one day's partition. Empty string disables per-day scanning. |
 | `EMAIL_S3_MAX_DATE_PREFIX_DAYS` | no | `62` | Widest span that still gets per-day prefixes; wider spans list the root prefix. |
 | `EMAIL_S3_MAX_BODY_SEARCH_DAYS` | no | `14` | Cap on a body-inclusive fuzzy search, which downloads whole objects. |
@@ -180,7 +187,7 @@ Neither dotenv file is committed. `.env.example` is the annotated template:
 | `EXPLORER_SESSION_IDLE_SECONDS` | no | `43200` | Central-mode Explorer session idle lifetime (12 hours). |
 | `EXPLORER_SESSION_ABSOLUTE_SECONDS` | no | `86400` | Central-mode Explorer session absolute lifetime (24 hours). |
 | `EXPLORER_LISTEN_ADDR` | no | `127.0.0.1:8080` | Address `explorer serve` listens on. Keep it on loopback behind the proxy. |
-| `EXPLORER_SESSION_SECRET` | central: **yes**; Elcano: recommended | a dev placeholder | Signs central login state and the cookie scoping search jobs to one browser. Generate with `openssl rand -hex 32`. |
+| `EXPLORER_SESSION_SECRET` | **yes** | a dev placeholder, refused at startup | Signs central login state and the cookie scoping search jobs to one browser. Generate with `openssl rand -hex 32`. |
 
 ### Authentication
 
