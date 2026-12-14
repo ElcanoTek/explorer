@@ -532,7 +532,9 @@ the option by hand and run `explorer tls reload`:
 ```
 
 The rendered site block reverse-proxies to `127.0.0.1:8080` and sets HSTS,
-`X-Content-Type-Options`, `X-Frame-Options: DENY` and `Referrer-Policy`.
+`X-Content-Type-Options`, `X-Frame-Options: DENY` and `Referrer-Policy`. Its
+access log is redacted: no query strings, cookies or tokens
+([Logs, audit and retention](#logs-audit-and-retention)).
 Certificates renew automatically about 30 days before expiry — no cron.
 
 Bootstrap pre-checks DNS (comparing the host's A record against the box's
@@ -554,7 +556,121 @@ terminate TLS, use the hostname in `EXPLORER_PUBLIC_URL` (and, in Elcano mode,
 one under the auth cookie's domain), and forward `Host` and
 `X-Forwarded-Proto` from a loopback peer (Explorer believes `X-Forwarded-Proto`
 only from loopback). Attachments can be large; raise your proxy's read timeout
-and max body size if you see truncated downloads.
+and max body size if you see truncated downloads. **Do not log query
+strings**: configure the proxy's access log to record the path only, and to
+leave out `Referer`, `Location`, `Cookie`, `Set-Cookie` and `Authorization`
+([Logs, audit and retention](#logs-audit-and-retention) says why).
+
+## Logs, audit and retention
+
+Explorer's URLs carry client data in the query string: sender, recipient and
+subject filters, keywords, dates, the S3 key of an opened message
+(`/email?s3_key=…`), attachment names (`/attachment?…&filename=…`) and
+signed download tickets (`/api/v1/download?ticket=…`, a credential until it
+expires). The rule for every log is therefore: **the path, never the query**,
+and never a cookie, token, message body or attachment.
+
+### What is written, and where
+
+| Record | Where | Fields | Never recorded |
+|---|---|---|---|
+| Caddy access log | journal of `caddy.service` | time, client IP and port, protocol, method, host, **path** (the URI is cut at `?` and logged as `/path?redacted`), remaining request headers (User-Agent, Accept, …), status, size, duration, remaining response headers | the query string; `Referer` and `Location` (both repeat full URLs); `Cookie`, `Set-Cookie`, `Authorization` |
+| Explorer request log | journal of `explorer.service`, one `request` line per non-static request | method, path, status, `duration_ms` | the query string, the signed-in user, headers, bodies |
+| Explorer API log | same journal, `api search_emails` and similar | operation, objects scanned, matches, full fetches, elapsed time | search arguments, results, the token |
+| Explorer error log | same journal | what failed and the storage or auth error. An S3 error can name the bucket, an object key or an AWS request id. This is why these stay in the service journal and the page or API response gets a fixed sentence | passwords, session cookies, CSRF tokens, bearer tokens, AWS credentials, message bodies, attachment content |
+| Access database (central mode) | `EXPLORER_ACCESS_DB` | access list (email, enabled, created/updated); sessions (token **hash**, subject, email, created, last seen, expiry, revoked); processed logout and access-provisioning events (event id, issuer, subject, version, times) | raw session tokens, anything about what a person searched or opened |
+| API token database | `EXPLORER_API_TOKEN_DB` | label, token prefix, token **hash**, scopes, created, last used, revoked | raw tokens, requests |
+
+Search jobs and view cursors live in memory only and are dropped after 15
+idle minutes or a restart. Attachments are never written to disk.
+
+Revocation is not deletion: a revoked token and a disabled access entry
+keep their rows (see [Retention](#retention)).
+
+**There is no per-message audit trail.** Explorer does not record who opened
+which message or ran which search: the request log has paths without
+identities, and the databases above record sign-in state, not activity. If a
+client requires "who read what", that has to be added as its own structured
+record (acting user and a stable object identifier, no bodies or search
+text) rather than recovered from access logs. Until then, S3 server access
+logging or CloudTrail data events on the bucket show object reads, attributed
+to Explorer's AWS identity, not to a person.
+
+### Retention
+
+Explorer sets no retention of its own; these are the operator's decisions.
+
+| Record | Kept until | To change |
+|---|---|---|
+| Caddy and Explorer journals | journald's limits on the host (by default a share of the disk, with no age limit) | `SystemMaxUse=` / `MaxRetentionSec=` in `/etc/systemd/journald.conf`, then `sudo systemctl restart systemd-journald`. Choose an age limit that matches the client's policy; 30 days is a reasonable ceiling for access logs. |
+| Sessions and logout events (central mode) | sessions end at `EXPLORER_SESSION_IDLE_SECONDS` / `EXPLORER_SESSION_ABSOLUTE_SECONDS`; revoked and expired rows are deleted at the next sign-in, old logout events when the next one arrives | those settings |
+| Access list (central mode) | **indefinitely.** Revoking access (`explorer access revoke`, or a revocation from Auth) disables the entry and ends that person's sessions; it does not delete the row. The email address and its created/updated times stay in the database. | Explorer has no purge command. Removing a disabled entry means deleting its row from `access_entries` in the access database by hand, with the service stopped and a backup taken. |
+| API tokens | **indefinitely.** `explorer token revoke` sets `revoked_at` and the token stops working; the row (label, prefix, token hash, scopes, created, last used, revoked) is kept. | As above: no purge command; delete the row from `api_tokens` by hand if policy requires it. |
+| Backups of the two databases | wherever the operator put them ([Explorer access database and backups](#explorer-access-database-and-backups)) | the backup job |
+
+Anything shipped off the box (a log collector, a support bundle, a pasted
+`journalctl` excerpt) carries these rules with it. `explorer env` redacts
+secrets when printing the configuration; send that, not the file.
+
+### Redaction in the Caddy site
+
+`explorer bootstrap` renders this `log` block (`deploy/explorer.caddy`):
+
+```caddyfile
+	log {
+		output stdout
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp "[?].*" "?redacted"
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+```
+
+The URI rule does not list parameter names, so a parameter added later is
+covered without touching this file. Caddy masks cookies and `Authorization`
+by default; they are deleted here so that does not depend on a default.
+
+**Boxes installed before this change keep their old site file** (`format
+console`, full URLs) because `explorer update` does not rewrite Caddy's
+configuration. `explorer doctor` warns `caddy-log-redaction` on them. To fix
+one, replace the `log { … }` block in the site file doctor names (normally
+`/etc/caddy/conf.d/explorer.caddy`) with the block above, or rerun bootstrap,
+then:
+
+```bash
+sudo explorer tls reload                 # validates, then reloads
+sudo explorer doctor                     # caddy-log-redaction: ok
+```
+
+Old journal entries are not rewritten, and journald cannot delete one
+unit's entries: `journalctl --vacuum-time=…` removes archived entries for
+every unit on the host. If the client's policy requires the old access-log
+lines gone, decide that with whoever owns the host's logs.
+
+### Verifying it
+
+```bash
+# 1. The configuration Caddy actually loaded has the filter on request>uri:
+sudo caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile \
+  | jq '.logging.logs[] | select(.encoder.format == "filter") | .encoder.fields["request>uri"]'
+#    → {"filter": "regexp", "regexp": "[?].*", "value": "?redacted"}
+
+# 2. A request with a recognisable query leaves no trace of it:
+curl -sk -o /dev/null "https://$(hostname -f)/?run_search=1&sender=canary-7f3a@example.com"
+sudo journalctl -u caddy -u explorer --since '1 minute ago' | grep -c canary-7f3a      # → 0
+sudo journalctl -u caddy --since '1 minute ago' | grep -o '"uri": "[^"]*"' | tail -1  # → "uri": "/?redacted"
+```
+
+The unit tests pin the same thing without a host: the rendered Caddyfile
+must carry the filter, and its pattern is run against Explorer's own URLs
+(`internal/ops/caddylog_test.go`).
 
 ## Managing the service
 

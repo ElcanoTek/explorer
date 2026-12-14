@@ -12,8 +12,25 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
+	# Access log, redacted. Explorer's URLs carry client data in the query
+	# string (search terms, senders, subjects, S3 keys, attachment names,
+	# signed download tickets), so the logged URI is cut at its "?", whatever
+	# the parameters are called. Referer and Location repeat those URLs and
+	# are dropped; cookies and bearer tokens are dropped rather than left to
+	# Caddy's default masking. `explorer doctor` checks this block
+	# (caddy-log-redaction); docs/DEPLOYMENT.md, "Logs, audit and retention".
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp "[?].*" "?redacted"
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
+			}
+		}
 	}
 }
