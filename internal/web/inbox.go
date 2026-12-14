@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -401,10 +402,10 @@ func (s *Server) startSearch(page *inboxPage, ranges []dayRange, signature, owne
 		func(ctx context.Context) ([]archive.Row, int, error) {
 			if mode == "fuzzy" {
 				if !fields.Subject && !fields.Sender && !fields.Body {
-					return nil, 0, errors.New("Choose at least one fuzzy search field.") //nolint:revive,staticcheck // ST1005: shown to the user verbatim.
+					return nil, 0, inputError("Choose at least one fuzzy search field.")
 				}
 				if strings.TrimSpace(keywords) == "" {
-					return nil, 0, errors.New("Enter at least one fuzzy keyword.") //nolint:revive,staticcheck // ST1005: shown to the user verbatim.
+					return nil, 0, inputError("Enter at least one fuzzy keyword.")
 				}
 				return s.inbox.SearchFuzzy(ctx, dr, strings.Split(keywords, ","), fields, matchAll, maxResults)
 			}
@@ -412,10 +413,31 @@ func (s *Server) startSearch(page *inboxPage, ranges []dayRange, signature, owne
 		})
 }
 
-// userError turns a storage failure into the message the page shows.
+// inputError is an error whose text was written for the person using the
+// page (a missing search field), so it is shown as is.
+type inputError string
+
+func (m inputError) Error() string { return string(m) }
+
+// archiveUnreadable is what the page says for any storage failure.
+const archiveUnreadable = "The archive could not be read. Try again; if it keeps failing, ask an administrator to check the Explorer logs."
+
+// userError turns a failed listing or search into the message the page
+// shows. Only text written for the reader is shown as is: a inputError, or
+// the unset-bucket hint (which names the setting, never its value). Any
+// other failure comes from S3 or the SDK and can name the bucket, a key, a
+// request id or an endpoint, so it goes to the service log and the page
+// gets a fixed sentence.
 func userError(err error) string {
-	if isCancellation(err) {
+	var msg inputError
+	switch {
+	case isCancellation(err):
 		return "The request was cancelled before it finished."
+	case errors.As(err, &msg):
+		return string(msg)
+	case errors.Is(err, archive.ErrBucketUnset):
+		return archive.ErrBucketUnset.Error()
 	}
-	return err.Error()
+	slog.Warn("archive read failed", "err", err)
+	return archiveUnreadable
 }
