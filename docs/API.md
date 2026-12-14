@@ -71,7 +71,7 @@ Tools (all `readOnlyHint: true`; names, schemas and descriptions are in
 | `get_email` | read | `s3_key` | Headers, `sender_authenticated`, attachments (`filename`, `content_type`, `size_bytes`), `body_text` (first 6,000 characters), `download_links` with each link's `cache` state, and `link_cache` (the email's manifest summary). |
 | `extract_download_links` | read | `s3_key` | Just the `download_links` and `link_cache`. |
 | `list_archived_attachments` | read | `s3_key` | The link archiver's manifest for the email, as written (`status: not_found` when there is none). |
-| `get_download_link` | read | `s3_key` + `filename` or `url` | A URL to fetch with Fleet's `download_url`: a signed Explorer link for an attachment or a cached link payload, else the live link (see below). `output_dir` is accepted and ignored (it belongs to the download_url tool). |
+| `get_download_link` | read | `s3_key` + `filename` or `url` | A URL to fetch with Fleet's `download_url`: a signed Explorer link for an attachment or a cached link payload, else the live link (see below). An uncached link whose signature has already expired is refused with `link_expired_not_archived`; an unknown `filename` is a `not_found` that lists the email's names in `available_filenames`. `output_dir` is accepted and ignored (it belongs to the download_url tool). |
 
 A tool result's text is the whole JSON body. Success bodies carry
 `"ok": true, "status": "success"`; failures are `isError: true` results with
@@ -177,8 +177,17 @@ since listing order is not result order.
 | Window | Behaviour |
 |---|---|
 | Wider than 3 days | Served, with a `date_window_auto_chunked` warning. |
-| Wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (default 62) | Refused. |
-| Body search wider than `EMAIL_S3_MAX_BODY_SEARCH_DAYS` (default 14) | Refused. |
+| Wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (default 62) | Refused with `date_window_too_wide`. |
+| Body search wider than `EMAIL_S3_MAX_BODY_SEARCH_DAYS` (default 14) | Refused with `date_window_too_wide`. |
+
+A `date_window_too_wide` refusal lists the searches that cover the same
+calendar days, newest first: `sub_ranges` (`date_from`/`date_to` pairs, at
+most 12), `sub_range_count` (all of them), `max_days` and `requested_days`.
+Explorer does not run them itself: the day caps are what bound one call's S3
+listing, header reads and whole-message downloads, and one call holds one
+concurrency slot under one `EXPLORER_API_MAX_SECONDS` deadline, so splitting
+inside a call would spend several calls' budget as one. A report over a long
+range is better pulled from the vendor's reporting API than from email.
 
 ## Link cache
 
@@ -206,10 +215,22 @@ resolves a `url` in this order:
 1. the email's manifest entry with `status` `archived` or
    `already_archived` and its `archive_key`;
 2. otherwise `by-url/<sha256(url)>/` directly (the hash contract);
-3. otherwise the live link, entity-decoded (`source: live`); it may have
-   expired.
+3. otherwise the live link, entity-decoded (`source: live`), with
+   `link_expires_at` when its signature names an expiry. A live link whose
+   signature has already expired is not returned: the call fails with HTTP
+   `410` and `code: link_expired_not_archived` (with `expired_at`), saying
+   the file cannot be downloaded from the email and to get the data from the
+   vendor's reporting API, a UI export or a history file in the workspace,
+   not to retry. The expiry is read from the link itself: S3 SigV4
+   (`X-Amz-Date` + `X-Amz-Expires`), GCS V4 (`X-Goog-Date` +
+   `X-Goog-Expires`), GCS V2 / S3 SigV2 / CloudFront (`Expires` with `Signature` and
+   `GoogleAccessId`, `AWSAccessKeyId` or `Key-Pair-Id`), Azure SAS (`se` with `sig` and
+   `sv`), also inside a known redirect wrapper. A link without a readable
+   expiry is returned as before and may still have expired.
 
-A `url` that is not one of the email's links is a `not_found`. These objects
+A `url` that is not one of the email's links is a `not_found`. So is a
+`filename` that is neither an attachment nor a download link's name; its
+message and `available_filenames` list the names the email does have. These objects
 sit inside the read-only runtime user's `emails/*` scope, so Explorer needs no
 extra AWS permission to read them.
 
@@ -245,7 +266,8 @@ archive it could not read.
 
 | Code | HTTP | Meaning |
 |---|---|---|
-| `invalid_argument`, `bounded_date_window_required`, `filter_not_meaningful` | 400 | Fix the arguments; `search_warnings` explains. |
+| `invalid_argument`, `bounded_date_window_required`, `filter_not_meaningful`, `date_window_too_wide` | 400 | Fix the arguments; `search_warnings` explains (`date_window_too_wide` lists the `sub_ranges` to run). |
+| `link_expired_not_archived` | 410 | `get_download_link`: the link expired (`expired_at`) and the archive has no copy. Not retryable; get the data from the vendor another way. |
 | `unauthorized` / `forbidden` | 401 / 403 | Token missing, revoked or lacking the scope. |
 | `archive_unavailable` | 502 | An S3 call failed (the S3 error code is named, e.g. `AccessDenied`). Retryable. Not "no email". |
 | `timeout` | 504 | The call ran past `EXPLORER_API_MAX_SECONDS` (default 240) and was stopped. Narrow the query and retry. |

@@ -211,18 +211,64 @@ func windowDays(from, to time.Time) int {
 	return int(archive.Day(to).Sub(archive.Day(from)).Hours()/24) + 1
 }
 
-// fittingWindow names both bounds of a window of maxDays ending at the later
-// bound, so a refused search is corrected in one step whichever way round the
-// caller wrote its dates: ` (date_from 2026-08-31 with date_to 2026-10-31 fits;
-// search earlier dates in a second call)`.
-func fittingWindow(to time.Time, maxDays int) string {
-	if maxDays < 1 {
-		return ""
+// maxListedSubRanges bounds the sub-ranges a too-wide window's error lists.
+const maxListedSubRanges = 12
+
+// subRanges splits the calendar days from..to covers into consecutive
+// windows of at most maxDays, newest first (the order a "latest report"
+// search wants), each one a search Explorer accepts. It returns at most
+// limit of them, and how many cover the whole span.
+func subRanges(from, to time.Time, maxDays, limit int) (ranges []Body, total int) {
+	maxDays = max(maxDays, 1)
+	total = (windowDays(from, to) + maxDays - 1) / maxDays
+	start := archive.Day(from)
+	for end := archive.Day(to); !end.Before(start) && len(ranges) < limit; end = end.AddDate(0, 0, -maxDays) {
+		first := end.AddDate(0, 0, -(maxDays - 1))
+		if first.Before(start) {
+			first = start
+		}
+		ranges = append(ranges, Body{"date_from": first.Format(isoDate), "date_to": end.Format(isoDate)})
 	}
-	end := archive.Day(to)
-	from := end.AddDate(0, 0, -(maxDays - 1))
-	return fmt.Sprintf(" (date_from %s with date_to %s fits; search earlier dates in a second call)",
-		from.Format("2006-01-02"), end.Format("2006-01-02"))
+	return ranges, total
+}
+
+// windowTooWide refuses a search over more days than the deployment scans in
+// one call, naming the exact searches that cover the same days instead.
+//
+// Explorer does not run those searches itself: the day caps are what bound
+// one call's S3 listing, header reads and (for body search) whole-message
+// downloads, and one call holds one concurrency slot under one
+// EXPLORER_API_MAX_SECONDS deadline (#107), so fanning a 75-day request out
+// inside one call would spend several calls' budget while counting as one.
+//
+// reportHint adds that a long-range report belongs in the vendor's reporting
+// API (inbox searches; the Outbox holds this deployment's own mail).
+func windowTooWide(days, maxDays int, kind string, from, to time.Time, reportHint bool) *Error {
+	listed, total := subRanges(from, to, maxDays, maxListedSubRanges)
+	parts := make([]string, len(listed))
+	for i, r := range listed {
+		parts[i] = fmt.Sprintf("%s..%s", r["date_from"], r["date_to"])
+	}
+	run := fmt.Sprintf("Run these %d searches instead, newest first", total)
+	if total > len(listed) {
+		run = fmt.Sprintf("It takes %d searches; the %d newest are", total, len(listed))
+	}
+	hint, suggestion := "", "Run sub_ranges one at a time."
+	if reportHint {
+		hint = " A report covering a long date range belongs in the vendor's (SSP's) reporting API, not email search."
+		suggestion = "Run sub_ranges one at a time, or get a long-range report from the vendor's reporting API."
+	}
+	e := invalidArg("The date window covers %d days; keep a %s at or under %d days. "+
+		"%s: %s.%s",
+		days, kind, maxDays, run, strings.Join(parts, ", "), hint)
+	e.Code = "date_window_too_wide"
+	e.Details = map[string]any{
+		"max_days": maxDays, "requested_days": days, "sub_ranges": listed, "sub_range_count": total,
+		"search_warnings": []Warning{warn("date_window_too_wide", "high",
+			fmt.Sprintf("The date window covers %d days; this deployment searches at most %d days per %s.", days, maxDays, kind),
+			suggestion)},
+	}
+	return e
 }
 
 func boundedDateError(tool string) *Error {
@@ -321,8 +367,7 @@ func (a *API) parseExact(args map[string]any) (*exactArgs, error) {
 	}
 	days := windowDays(x.fromBound, x.toBound)
 	if days > a.settings.MaxDatePrefixDays {
-		return nil, invalidArg("The date window covers %d days; keep a search at or under %d days%s.",
-			days, a.settings.MaxDatePrefixDays, fittingWindow(x.toBound, a.settings.MaxDatePrefixDays))
+		return nil, windowTooWide(days, a.settings.MaxDatePrefixDays, "search", x.fromBound, x.toBound, true)
 	}
 	if days > autoChunkDays {
 		x.warnings = append(x.warnings, chunkWarning(days))
@@ -521,8 +566,7 @@ func (a *API) SearchEmailsFuzzy(r *http.Request, args map[string]any) (Body, err
 		if q.Body {
 			kind = "body search"
 		}
-		return nil, invalidArg("The date window covers %d days; keep a %s at or under %d days%s.",
-			days, kind, maxDays, fittingWindow(q.To, maxDays))
+		return nil, windowTooWide(days, maxDays, kind, q.From, q.To, true)
 	}
 	warnings := a.queryWarnings(queryWarningInput{subjectKeywords: keywords, dateFrom: dateFrom, dateTo: dateTo,
 		maxResults: q.MaxResults})

@@ -5,6 +5,8 @@ package api
 
 import (
 	"context"
+	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -243,5 +245,118 @@ func TestWideFuzzySearchesWarn(t *testing.T) {
 	status, body := h.post("search_emails_fuzzy", map[string]any{"keywords": []string{"pacing"}, "date_from": "2026-05-25", "date_to": "2026-06-01"}, h.raw)
 	if status != http.StatusOK || !strings.Contains(strings.Join(codes(body), ","), "date_window_auto_chunked") {
 		t.Fatalf("%d %v", status, body)
+	}
+}
+
+// gcsReportLink is a vendor's daily report link as it appears in the HTML
+// (&amp; as written): a Google Cloud Storage V2 signed URL valid 7 days.
+func gcsReportLink(expires time.Time) string {
+	return fmt.Sprintf("https://storage.googleapis.com/bucket.example/daily/Full_Data_Report.csv.gz"+
+		"?GoogleAccessId=svc%%40proj.iam.example&amp;Expires=%d&amp;Signature=abc%%2Fdef%%3D", expires.Unix())
+}
+
+func linkEmail(links ...string) []byte {
+	body := ""
+	for _, l := range links {
+		body += `<a href="` + l + `">Download report</a> `
+	}
+	return []byte("Authentication-Results: " + passAuth + "\r\nFrom: <reports@vendor.example>\r\nTo: inbox@example.com\r\n" +
+		"Subject: Daily report\r\nDate: Mon, 25 May 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: text/html\r\n\r\n" + body + "\r\n")
+}
+
+// A client's agent fetched a never-archived report link 26 times: Explorer
+// handed back the raw signed URL, the store answered ExpiredToken, and the
+// agent tried again. A link whose own signature says it has expired is now
+// refused with a stable code that says not to retry and where to go instead.
+func TestAnExpiredUnarchivedLinkIsRefusedNotHandedBack(t *testing.T) {
+	h := newHarness(t, nil)
+	expired := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC) // the harness clock is 2026-06-03 15:00
+	link := gcsReportLink(expired)
+	email := "emails/2026/05/25/expired"
+	h.put(email, linkEmail(link))
+	for _, args := range []map[string]any{
+		{"s3_key": email, "url": link},
+		{"s3_key": email, "url": html.UnescapeString(link)},
+		{"s3_key": email, "filename": "Full_Data_Report.csv.gz"},
+	} {
+		status, body := h.post("get_download_link", args, h.raw)
+		msg, _ := body["error"].(string)
+		if status != http.StatusGone || body["code"] != "link_expired_not_archived" || body["download_url"] != nil ||
+			body["retryable"] != nil || body["expired_at"] != "2026-06-01T10:00:00Z" {
+			t.Fatalf("%v: %d %v", args, status, body)
+		}
+		for _, want := range []string{"expired on 2026-06-01 10:00 UTC", "never archived", "Do not retry",
+			"reporting API", "export", "shared/reports/"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%v: message lacks %q: %s", args, want, msg)
+			}
+		}
+	}
+}
+
+func TestALiveSignedLinkCarriesItsExpiry(t *testing.T) {
+	h := newHarness(t, nil)
+	link := gcsReportLink(time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC))
+	email := "emails/2026/06/01/fresh"
+	h.put(email, linkEmail(link))
+	status, body := h.post("get_download_link", map[string]any{"s3_key": email, "url": link}, h.raw)
+	if status != http.StatusOK || body["source"] != "live" || body["download_url"] != html.UnescapeString(link) ||
+		body["link_expires_at"] != "2026-06-08T10:00:00Z" {
+		t.Fatalf("%d %v", status, body)
+	}
+}
+
+func TestAnExpiredLinkStillServesItsArchivedCopy(t *testing.T) {
+	h := newHarness(t, nil)
+	link := gcsReportLink(time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC))
+	email := "emails/2026/05/14/archived"
+	cachedKey := "emails/attachments/by-url/" + archive.URLHash(link) + "/Full_Data_Report.csv.gz"
+	h.put(email, linkEmail(link))
+	h.put(cachedKey, []byte("gz"))
+	for _, args := range []map[string]any{
+		{"s3_key": email, "url": link},
+		{"s3_key": email, "filename": "Full_Data_Report.csv.gz"},
+	} {
+		status, body := h.post("get_download_link", args, h.raw)
+		if status != http.StatusOK || body["source"] != "cached" || body["cached"] != true {
+			t.Fatalf("%v: %d %v", args, status, body)
+		}
+	}
+}
+
+// A filename the email does not have names the ones it does, so the caller
+// recovers in one call instead of guessing again.
+func TestAMissingFilenameListsTheEmailsFiles(t *testing.T) {
+	h := newHarness(t, nil)
+	email, _ := h.withReport()
+	status, body := h.post("get_download_link", map[string]any{"s3_key": email, "filename": "Full_Data_Report.csv.gz"}, h.raw)
+	msg, _ := body["error"].(string)
+	names, _ := body["available_filenames"].([]any)
+	if status != http.StatusNotFound || body["code"] != "not_found" ||
+		!strings.Contains(msg, `"summary.csv"`) || !strings.Contains(msg, `"report.csv"`) {
+		t.Fatalf("%d %v", status, body)
+	}
+	got := map[string]bool{}
+	for _, n := range names {
+		got[n.(string)] = true
+	}
+	if !got["summary.csv"] || !got["report.csv"] {
+		t.Fatalf("available_filenames %v", names)
+	}
+	// Every listed name is accepted.
+	for n := range got {
+		if status, body := h.post("get_download_link", map[string]any{"s3_key": email, "filename": n}, h.raw); status != http.StatusOK {
+			t.Errorf("listed %q refused: %d %v", n, status, body)
+		}
+	}
+
+	bare := "emails/2026/06/01/bare"
+	h.put(bare, mailFrom("reports@vendor.example", passAuth, "Weekly pacing", "no files here"))
+	status, body = h.post("get_download_link", map[string]any{"s3_key": bare, "filename": "x.csv"}, h.raw)
+	msg, _ = body["error"].(string)
+	if status != http.StatusNotFound || !strings.Contains(msg, "no attachments and no download links") ||
+		len(body["available_filenames"].([]any)) != 0 {
+		t.Fatalf("bare: %d %v", status, body)
 	}
 }

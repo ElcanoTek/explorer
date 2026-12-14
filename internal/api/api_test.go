@@ -194,7 +194,7 @@ func TestSearchEmailsValidation(t *testing.T) {
 		{map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01", "bogus": 1}, "invalid_argument"},
 		{map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01", "sender_contains": "!!"}, "filter_not_meaningful"},
 		{map[string]any{"date_from": "June 1", "date_to": "2026-06-01"}, "invalid_argument"},
-		{map[string]any{"date_from": "2026-01-01", "date_to": "2026-06-01"}, "invalid_argument"},
+		{map[string]any{"date_from": "2026-01-01", "date_to": "2026-06-01"}, "date_window_too_wide"},
 		{map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01", "max_results": 501}, "invalid_argument"},
 		{map[string]any{"date_from": "2026-06-01", "date_to": "2026-06-01", "has_payload": "yes"}, "invalid_argument"},
 	} {

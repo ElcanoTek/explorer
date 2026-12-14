@@ -44,8 +44,7 @@ func (a *API) SearchOutbox(r *http.Request, _ *apitoken.Token, args map[string]a
 		return nil, err
 	}
 	if days := windowDays(from, to); days > a.settings.MaxDatePrefixDays {
-		return nil, invalidArg("The date window covers %d days; keep a search at or under %d days%s.",
-			days, a.settings.MaxDatePrefixDays, fittingWindow(to, a.settings.MaxDatePrefixDays))
+		return nil, windowTooWide(days, a.settings.MaxDatePrefixDays, "search", from, to, false)
 	}
 	ctx, cancel := a.withDeadline(r)
 	defer cancel()
