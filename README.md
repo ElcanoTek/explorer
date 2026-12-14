@@ -329,6 +329,11 @@ explorer update    # verify + install the latest signed release + restart (rolle
 - **Sanitized bodies.** HTML mail is cleaned before rendering, and Explorer
   sets `X-Content-Type-Options`, `X-Frame-Options: DENY` and a
   `strict-origin-when-cross-origin` referrer policy.
+- **Nothing is cached, and errors stay generic.** Every response except a
+  static file is sent `Cache-Control: no-store`, so pages, redirects and
+  downloads (and the search terms and S3 keys in their URLs) are not kept by
+  a browser or proxy. When S3 fails, the page says the archive could not be
+  read; the SDK's detail (bucket, key, request id) goes to the service log.
 - **Attachments never touch disk.** A download is extracted from the message
   in memory and streamed to the browser, served sandboxed with active content
   types downgraded to `application/octet-stream`.

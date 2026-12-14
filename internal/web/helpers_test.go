@@ -35,6 +35,7 @@ type fakeStore struct {
 	mu      sync.Mutex
 	objects map[string]fakeObject
 	gets    int
+	listErr error // when set, every listing fails with it
 }
 
 type fakeObject struct {
@@ -53,6 +54,9 @@ func (f *fakeStore) put(key, body string, at time.Time) {
 func (f *fakeStore) List(_ context.Context, prefix, token string, maxKeys int32) (archive.ListPage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return archive.ListPage{}, f.listErr
+	}
 	var keys []string
 	for k := range f.objects {
 		if strings.HasPrefix(k, prefix) && k > token {

@@ -307,7 +307,12 @@ type headerWriter struct {
 	http.ResponseWriter
 	nonce       string
 	wroteHeader bool
-	before      []func(http.Header)
+	// noStore marks every response that is not a static file: a page, a
+	// redirect, an error or a download may carry archive data, a session
+	// cookie or a URL with search terms in it, so no browser or
+	// intermediary may keep a copy. A handler's own Cache-Control wins.
+	noStore bool
+	before  []func(http.Header)
 }
 
 func (h *headerWriter) WriteHeader(code int) {
@@ -321,6 +326,9 @@ func (h *headerWriter) WriteHeader(code int) {
 			hdr.Set("Content-Security-Policy", cspForPage(h.nonce))
 		} else if hdr.Get("Content-Security-Policy") == "" {
 			hdr.Set("Content-Security-Policy", cspNonPage)
+		}
+		if h.noStore && hdr.Get("Cache-Control") == "" {
+			hdr.Set("Cache-Control", "no-store")
 		}
 		for k, v := range map[string]string{
 			"X-Content-Type-Options": "nosniff",
@@ -352,7 +360,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		nonce := make([]byte, 16)
 		_, _ = rand.Read(nonce)
 		n := base64.RawURLEncoding.EncodeToString(nonce)
-		hw := &headerWriter{ResponseWriter: w, nonce: n}
+		hw := &headerWriter{ResponseWriter: w, nonce: n, noStore: !strings.HasPrefix(r.URL.Path, "/static/")}
 		start := s.now()
 		rec := &statusRecorder{headerWriter: hw}
 		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxNonce, n)))

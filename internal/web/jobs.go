@@ -138,7 +138,7 @@ func (s *jobStore) start(signature, owner string, maxRuntime time.Duration,
 				j.CancelReason = "user"
 			}
 		case err != nil:
-			j.Status, j.Err = jobError, err.Error()
+			j.Status, j.Err = jobError, userError(err)
 		default:
 			j.Status, j.Rows, j.Scanned = jobDone, rows, scanned
 		}

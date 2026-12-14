@@ -8,6 +8,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ElcanoTek/explorer/internal/archive"
 	"github.com/ElcanoTek/explorer/internal/centralauth"
 	"github.com/ElcanoTek/explorer/internal/config"
 )
@@ -207,6 +210,99 @@ func TestSearchTimeoutIsReportedAsTimeout(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("job never timed out")
+}
+
+// Nothing but a static file may be kept by a browser or a proxy: pages and
+// redirects carry archive data, session cookies, or search terms and S3
+// keys in their URLs.
+func TestOnlyStaticFilesAreCacheable(t *testing.T) {
+	check := func(name string, resp response, status int) {
+		t.Helper()
+		if resp.StatusCode != status {
+			t.Errorf("%s: status %d, want %d", name, resp.StatusCode, status)
+		}
+		if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Errorf("%s: Cache-Control %q", name, cc)
+		}
+	}
+	e := elcanoEnv(t)
+	key, at := todayKey("cached")
+	e.store.put(key, "From: a@vendor.example\r\nTo: b@example.com\r\nSubject: Report\r\nMIME-Version: 1.0\r\n"+
+		"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nBody\r\n"+
+		"--b\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"r.csv\"\r\n\r\na,b\r\n--b--\r\n", at)
+	q := url.QueryEscape(key)
+	check("inbox", e.get("/"), http.StatusOK)
+	check("day view", e.get("/?run_search=1&mode=view"), http.StatusOK)
+	check("search start", e.get("/?run_search=1&mode=exact&sender=vendor"), http.StatusSeeOther)
+	check("outbox", e.get("/outbox"), http.StatusOK)
+	check("email", e.get("/email?s3_key="+q), http.StatusOK)
+	check("email not found", e.get("/email?s3_key=elsewhere%2Fx"), http.StatusNotFound)
+	check("attachment", e.get("/attachment?s3_key="+q+"&filename=r.csv"), http.StatusOK)
+	check("attachment not found", e.get("/attachment?s3_key="+q+"&filename=none.csv"), http.StatusNotFound)
+	check("unknown path", e.get("/nope"), http.StatusNotFound)
+	check("health", e.get("/health"), http.StatusOK)
+	check("logout", e.post("/logout", nil), http.StatusSeeOther)
+
+	out := newEnv(t, map[string]string{"EXPLORER_AUTH_MODE": "elcano"})
+	check("signed out, inbox", out.get("/?run_search=1&mode=exact&subject=secret"), http.StatusSeeOther)
+	check("signed out, login", out.get("/login"), http.StatusSeeOther)
+	check("signed-out page", out.get("/signed-out"), http.StatusOK)
+
+	c := centralEnv(t)
+	check("central, protected", c.get("/email?s3_key=emails%2Fone"), http.StatusSeeOther)
+	check("central, login", c.get("/auth/login"), http.StatusSeeOther)
+	check("central, bad callback", c.get("/auth/callback?error=access_denied"), http.StatusBadRequest)
+	check("central, callback", c.completeLogin("/"), http.StatusSeeOther)
+	home := c.get("/")
+	check("central, inbox", home, http.StatusOK)
+	csrf := regexp.MustCompile(`name="csrf_token" value="([0-9a-f]+)"`).FindStringSubmatch(home.body)
+	if csrf == nil {
+		t.Fatal("no CSRF token on the page")
+	}
+	check("central, logout without CSRF", c.post("/logout", nil), http.StatusForbidden)
+	check("central, logout", c.post("/logout", url.Values{"csrf_token": {csrf[1]}}), http.StatusSeeOther)
+}
+
+// An S3 failure names the bucket, a key, a request id or an endpoint. The
+// page shows a fixed sentence; the detail goes to the service log.
+func TestStorageFailuresShowAGenericMessage(t *testing.T) {
+	e := elcanoEnv(t)
+	e.store.listErr = errors.New("operation error S3: ListObjectsV2, https response error StatusCode: 403, " +
+		"RequestID: 7XQ1EXAMPLE, HostID: host+id=, api error AccessDenied: User arn:aws:iam::123456789012:user/explorer " +
+		"is not authorized to perform s3:ListBucket on resource arn:aws:s3:::private-archive-bucket")
+	assertGeneric := func(name string, page response) {
+		t.Helper()
+		if page.StatusCode != http.StatusOK || !strings.Contains(page.body, archiveUnreadable) {
+			t.Errorf("%s: status %d, generic message missing:\n%s", name, page.StatusCode, page.body)
+		}
+		for _, leak := range []string{"private-archive-bucket", "RequestID", "7XQ1EXAMPLE", "arn:aws", "AccessDenied", "ListObjectsV2"} {
+			if strings.Contains(page.body, leak) {
+				t.Errorf("%s: the page shows %q", name, leak)
+			}
+		}
+	}
+	assertGeneric("day view", e.get("/?run_search=1&mode=view"))
+	for _, search := range []string{"/?run_search=1&mode=exact&sender=vendor", "/?run_search=1&mode=fuzzy&keywords=report&search_subject=on"} {
+		start := e.get(search)
+		if start.StatusCode != http.StatusSeeOther {
+			t.Fatalf("%s: status %d", search, start.StatusCode)
+		}
+		var page response
+		for i := 0; i < 100; i++ {
+			if page = e.get(start.Header.Get("Location")); !strings.Contains(page.body, "Search in progress") {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		assertGeneric(search, page)
+	}
+	// Messages written for the reader still arrive as written.
+	if got := userError(inputError("Enter at least one fuzzy keyword.")); got != "Enter at least one fuzzy keyword." {
+		t.Errorf("user message rewritten: %q", got)
+	}
+	if got := userError(fmt.Errorf("list: %w", archive.ErrBucketUnset)); !strings.Contains(got, "EMAIL_S3_BUCKET is not set") {
+		t.Errorf("unset-bucket hint lost: %q", got)
+	}
 }
 
 func TestOutOfScopeKeysAre404(t *testing.T) {
