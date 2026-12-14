@@ -93,7 +93,13 @@ Two guardrails come with that design:
   fallback above, and for a format that does not name one calendar day:
   a coarser one (`%Y/%m/`) or one that repeats (`%j/`, `%m/%d/`). A
   format names a day when it has `%Y` and either `%j` or a month and a day.
-  The time shown on a result row is still `LastModified`.
+- The time on a result row is the mail's, not the copy's. Under a day
+  partition a row shows and sorts by the message's `Date` header when it
+  parses and falls within one day of the partition day; otherwise it shows
+  the partition day alone, with no time. `LastModified` is shown only where
+  it also decides membership (the cases above), since nothing else dates the
+  object there. Details are in
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#search-returns-zero-results-but-the-archive-is-not-empty).
 
 Headers for each candidate are then read with a ranged `GET` of
 `EMAIL_HEADER_FETCH_BYTES` bytes (default 64 KB) — enough for the header

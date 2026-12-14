@@ -43,12 +43,15 @@ func New(store Store, s config.Settings) *Inbox {
 
 // Row is one result line.
 type Row struct {
-	S3Key        string
-	Subject      string
-	From         string
-	To           string
-	Date         string
-	ReceivedAt   string // Python isoformat in UTC: 2026-01-02T03:04:05+00:00
+	S3Key   string
+	Subject string
+	From    string
+	To      string
+	Date    string
+	// ReceivedAt is what the row shows and sorts by (receivedAt): a UTC
+	// timestamp in Python isoformat (2026-01-02T03:04:05+00:00), or a bare
+	// date (2026-01-02) when only the day partition is known.
+	ReceivedAt   string
 	SizeBytes    int64
 	FuzzyScore   int
 	MatchedTerms int
@@ -68,8 +71,11 @@ type FuzzyFields struct {
 // PendingObject is a listed object not yet shown on a view page.
 type PendingObject struct {
 	Key          string
-	LastModified string
+	LastModified time.Time
 	SizeBytes    int64
+	// Day is the day partition the object was listed under, zero when the
+	// key gives no day (scanPrefix.day).
+	Day time.Time
 }
 
 // CursorState resumes a paginated day view.
@@ -136,12 +142,15 @@ func parallel(ctx context.Context, n int, fn func(i int) error) error {
 // listObjects lists every object the ranges cover, deduplicated across
 // prefixes: everything under a day partition of a requested day, and, where
 // the key gives no date, what LastModified puts in a window (rangePrefixes).
-func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]Object, int, error) {
+//
+// Each object comes with the prefix it was listed under, whose day (if any)
+// decides the row's received time (receivedAt).
+func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]candidate, int, error) {
 	if len(ranges) == 0 {
 		return nil, 0, nil
 	}
 	windows, prefixes := in.rangePrefixes(ranges)
-	var rows []Object
+	var rows []candidate
 	seen := map[string]bool{}
 	for _, sp := range prefixes {
 		prefix := sp.prefix
@@ -159,7 +168,7 @@ func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]Object,
 					continue
 				}
 				seen[obj.Key] = true
-				rows = append(rows, obj)
+				rows = append(rows, candidate{obj, sp})
 			}
 			if page.NextToken == "" {
 				break
@@ -170,10 +179,10 @@ func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]Object,
 	return rows, len(rows), nil
 }
 
-func rowFor(obj Object, h headers) Row {
+func rowFor(c candidate, h headers) Row {
 	return Row{
-		S3Key: obj.Key, Subject: h.Subject, From: h.From, To: h.To, Date: h.Date,
-		ReceivedAt: isoformat(obj.LastModified), SizeBytes: obj.Size,
+		S3Key: c.obj.Key, Subject: h.Subject, From: h.From, To: h.To, Date: h.Date,
+		ReceivedAt: receivedAt(c.obj, c.sp.day, h.Date), SizeBytes: c.obj.Size,
 	}
 }
 
@@ -212,7 +221,7 @@ func (in *Inbox) ViewPage(ctx context.Context, ranges []DateRange, pageSize int,
 					continue
 				}
 				state.Pending = append(state.Pending, PendingObject{
-					Key: obj.Key, LastModified: isoformat(obj.LastModified), SizeBytes: obj.Size,
+					Key: obj.Key, LastModified: obj.LastModified, SizeBytes: obj.Size, Day: sp.day,
 				})
 				scanned++
 			}
@@ -231,10 +240,8 @@ func (in *Inbox) ViewPage(ctx context.Context, ranges []DateRange, pageSize int,
 			return nil, nil, 0, err
 		}
 		for i, p := range batch {
-			rows = append(rows, Row{
-				S3Key: p.Key, Subject: hs[i].Subject, From: hs[i].From, To: hs[i].To,
-				Date: hs[i].Date, ReceivedAt: p.LastModified, SizeBytes: p.SizeBytes,
-			})
+			obj := Object{Key: p.Key, LastModified: p.LastModified, Size: p.SizeBytes}
+			rows = append(rows, rowFor(candidate{obj, scanPrefix{day: p.Day}}, hs[i]))
 		}
 		state.Pending = state.Pending[take:]
 	}
@@ -258,7 +265,7 @@ func (in *Inbox) Search(ctx context.Context, ranges []DateRange, q ExactQuery, l
 		batch := objects[start:min(start+fetchWorkers, len(objects))]
 		hs := make([]headers, len(batch))
 		if err := parallel(ctx, len(batch), func(i int) error {
-			h, err := in.fetchHeaders(ctx, batch[i].Key)
+			h, err := in.fetchHeaders(ctx, batch[i].obj.Key)
 			hs[i] = h
 			return err
 		}); err != nil {
@@ -362,8 +369,8 @@ func (in *Inbox) SearchFuzzy(ctx context.Context, ranges []DateRange, keywords [
 	return matches, scanned, nil
 }
 
-func (in *Inbox) fuzzyScore(ctx context.Context, obj Object, terms []string, f FuzzyFields, matchAll bool) (*Row, error) {
-	h, err := in.fetchHeaders(ctx, obj.Key)
+func (in *Inbox) fuzzyScore(ctx context.Context, c candidate, terms []string, f FuzzyFields, matchAll bool) (*Row, error) {
+	h, err := in.fetchHeaders(ctx, c.obj.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +395,7 @@ func (in *Inbox) fuzzyScore(ctx context.Context, obj Object, terms []string, f F
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			msg, err := in.readFull(ctx, obj.Key)
+			msg, err := in.readFull(ctx, c.obj.Key)
 			if err != nil {
 				return nil, err
 			}
@@ -423,7 +430,7 @@ func (in *Inbox) fuzzyScore(ctx context.Context, obj Object, terms []string, f F
 	if !matched {
 		return nil, nil
 	}
-	row := rowFor(obj, h)
+	row := rowFor(c, h)
 	row.FuzzyScore = score + 1
 	for _, hit := range hits {
 		if hit {

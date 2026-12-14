@@ -148,6 +148,9 @@ type window struct{ start, end time.Time }
 // (namesOneDay): a coarser one (%Y/%m/) or a repeating one (%d/, %m/%d/,
 // %j/). Those prefixes have no day. The scan is
 // bounded the same way in both cases: by the prefixes listed.
+//
+// The prefix's day also decides the time a row shows (receivedAt): under a
+// day partition never LastModified.
 func (in *Inbox) rangePrefixes(ranges []DateRange) ([]window, []scanPrefix) {
 	windows := make([]window, 0, len(ranges))
 	var order []string

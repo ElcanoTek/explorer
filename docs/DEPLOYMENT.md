@@ -964,16 +964,33 @@ Things that bite:
 With a daily `EMAIL_S3_DATE_PREFIX_FORMAT`, the day in the key decides: a
 message under `emails/2024/03/10/` is found by searching 2024-03-10, even
 when the archive was bulk-copied into S3 later and every object's
-`LastModified` is the copy date. The row still shows `LastModified` as its
-time, so migrated mail lists with the copy time.
+`LastModified` is the copy date.
+
+**The time on a result row** (day view, Search and Fuzzy Search alike) never
+comes from `LastModified` under a day partition, so migrated mail does not
+list with its copy time:
+
+| The object is listed under | The message's `Date` header | The row shows and sorts by |
+|---|---|---|
+| a day partition | parses (RFC 5322) and is within one day either side of the partition day | the `Date` header, as a full timestamp |
+| a day partition | missing, unreadable, or further from the partition day than that | the partition day alone (`March 10, 2024`, no time) |
+| a prefix that gives no day (below) | any | `LastModified` |
+
+The sender writes the `Date` header, so it is believed only while the
+partition, which the receiving side wrote, agrees with it; the one day of
+slack covers a partition named in another time zone, mail queued overnight
+and ordinary clock error. A row with only its day sorts as the start of that
+day, after the day's timed rows. Opening the message always shows its own
+`Date` header as sent. The agent API's `received_at` is unchanged: it is
+`LastModified` (docs/API.md).
 
 **`LastModified`** is the test only where the key gives no day: with no date
 format, for a range wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (the root
 LIST), and for a format that does not name one calendar day: a coarser one
 (`%Y/%m/`) or one that repeats (`%j/`, `%m/%d/`, `%y/%m/%d/`). A format
 names a day when it has `%Y` and either `%j` or a month and a day. In those
-cases a bulk-copied archive is found under its copy date, not the mail date;
-partition it by day to search by mail date.
+cases a bulk-copied archive is found under its copy date, not the mail date,
+and its rows show the copy time; partition it by day to search by mail date.
 
 ### Clock skew
 

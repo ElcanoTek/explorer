@@ -101,26 +101,35 @@
 
     const formatTime = (value) => normalizeMeridiem(timeFormatter.format(value));
 
-    const formatMobileTimestamp = (value) => {
+    const desktopDayFormatter = new Intl.DateTimeFormat(undefined, {
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    });
+
+    // dateOnly: the server knows the day (the S3 day partition) but not the
+    // time, so none is shown.
+    const formatMobileTimestamp = (value, dateOnly) => {
       const now = new Date();
       const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       const valueStart = new Date(value.getFullYear(), value.getMonth(), value.getDate());
       const dayDiff = Math.round((todayStart.getTime() - valueStart.getTime()) / 86400000);
-      const time = formatTime(value);
+      const time = dateOnly ? "" : formatTime(value);
+      const withTime = (label) => (dateOnly ? label : `${label} \u00B7 ${time}`);
 
       if (dayDiff === 0) {
-        return time;
+        return dateOnly ? "Today" : time;
       }
 
       if (dayDiff === 1) {
-        return `Yesterday \u00B7 ${time}`;
+        return withTime("Yesterday");
       }
 
       if (value.getFullYear() === now.getFullYear()) {
-        return `${mobileSameYearFormatter.format(value)} \u00B7 ${time}`;
+        return withTime(mobileSameYearFormatter.format(value));
       }
 
-      return `${mobilePreviousYearFormatter.format(value)} \u00B7 ${time}`;
+      return withTime(mobilePreviousYearFormatter.format(value));
     };
 
     document.querySelectorAll(".inbox-row__time[data-received-at]").forEach((cell) => {
@@ -128,13 +137,18 @@
       if (!rawValue) {
         return;
       }
-      const parsed = new Date(rawValue);
-      if (Number.isNaN(parsed.getTime())) {
+      const received = dateRanges.parseReceivedAt(rawValue);
+      if (!received) {
         return;
       }
-      const formatted = mobileTimestampQuery.matches
-        ? formatMobileTimestamp(parsed)
-        : normalizeMeridiem(desktopFormatter.format(parsed));
+      let formatted;
+      if (mobileTimestampQuery.matches) {
+        formatted = formatMobileTimestamp(received.date, received.dateOnly);
+      } else if (received.dateOnly) {
+        formatted = desktopDayFormatter.format(received.date);
+      } else {
+        formatted = normalizeMeridiem(desktopFormatter.format(received.date));
+      }
       cell.textContent = formatted;
     });
   };
@@ -238,10 +252,13 @@
     if (!rawReceived) {
       return;
     }
-    const parsed = new Date(rawReceived);
-    if (Number.isNaN(parsed.getTime())) {
+    // A row that only knows its day keeps the message's own Date header in
+    // the detail panel.
+    const received = dateRanges.parseReceivedAt(rawReceived);
+    if (!received || received.dateOnly) {
       return;
     }
+    const parsed = received.date;
     const detailDate = root.querySelector(".email-meta__date");
     if (!detailDate) {
       return;

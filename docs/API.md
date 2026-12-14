@@ -88,7 +88,8 @@ over Explorer's size limits is `413` with `"code": "too_large"`.
 ### Results
 
 Each email in `emails` has `s3_key`, `subject`, `from`, `to`, `date`,
-`received_at` (S3 LastModified, ISO 8601), `size_bytes`,
+`received_at` (S3 LastModified, ISO 8601; for mail copied into the bucket
+later this is the copy time, so use `date` for when it was sent), `size_bytes`,
 `sender_authenticated`, `payload_checked`,
 `has_attachments`, `attachment_count` and `attachment_names`. Exact searches
 add `has_download_links`, `download_link_count`, `download_links` (when
