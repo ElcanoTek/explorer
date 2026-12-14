@@ -180,16 +180,12 @@ func TestExactSearchFiltersBySender(t *testing.T) {
 func TestExactSearchStopsAtMaxInListingOrder(t *testing.T) {
 	objects := map[string][]byte{}
 	for i := 0; i < 40; i++ {
-		objects[fmt.Sprintf("emails/2026/06/01/m%02d", i)] = fixture(t, "hello.eml")
+		// Each a minute later than the last, by its Date header: under a day
+		// partition that is what a row sorts by (receivedAt).
+		objects[fmt.Sprintf("emails/2026/06/01/m%02d", i)] = dated(received.Add(time.Duration(i) * time.Minute).Format(time.RFC1123Z))
 	}
 	fake := newFake(objects)
 	fake.pageSize = 7
-	for i := 0; i < 40; i++ {
-		k := fmt.Sprintf("emails/2026/06/01/m%02d", i)
-		o := fake.objects[k]
-		o.modified = received.Add(time.Duration(i) * time.Minute)
-		fake.objects[k] = o
-	}
 	rows, scanned, err := New(fake, settings()).Search(context.Background(), oneDay, ExactQuery{}, 5)
 	if err != nil || scanned != 40 || len(rows) != 5 {
 		t.Fatalf("len=%d scanned=%d err=%v", len(rows), scanned, err)
@@ -216,7 +212,7 @@ func TestListingFiltersPrefixesAndDuplicates(t *testing.T) {
 	in := New(fake, settings())
 	// The same day twice, and again inside a wider range: each key once.
 	objs, scanned, err := in.listObjects(context.Background(), []DateRange{oneDay[0], oneDay[0], {Start: day.AddDate(0, 0, -1), End: day}})
-	if err != nil || scanned != 2 || objs[0].Key != "emails/2026/06/01/in" || objs[1].Key != "emails/2026/06/01/late" {
+	if err != nil || scanned != 2 || objs[0].obj.Key != "emails/2026/06/01/in" || objs[1].obj.Key != "emails/2026/06/01/late" {
 		t.Fatalf("objs=%+v scanned=%d err=%v", objs, scanned, err)
 	}
 }

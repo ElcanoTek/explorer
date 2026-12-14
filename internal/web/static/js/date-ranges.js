@@ -6,6 +6,9 @@
 // reversed ranges are swapped, overlapping and adjacent ranges merge, and the
 // total is the number of distinct days covered. The server stays the
 // authority; this only drives the warning and the confirm prompt.
+//
+// parseReceivedAt reads a result row's received time, which the server sends
+// as a UTC timestamp or, when only the day partition is known, a bare date.
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) {
@@ -63,5 +66,29 @@
     return maxDays;
   }
 
-  return { toDayNumber, summarizeRanges, expensiveThreshold, maxAllowedDays };
+  /**
+   * A row's received time (archive.receivedAt on the server): a timestamp
+   * gives { date, dateOnly: false }; a bare YYYY-MM-DD gives that calendar
+   * day at local midnight with dateOnly: true, so it is shown as that day in
+   * every time zone and without a made-up time. Anything else is null.
+   */
+  function parseReceivedAt(value) {
+    const raw = String(value || "").trim();
+    const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    if (day) {
+      const [year, month, dayOfMonth] = day.slice(1).map(Number);
+      const date = new Date(year, month - 1, dayOfMonth);
+      if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== dayOfMonth) {
+        return null;
+      }
+      return { date, dateOnly: true };
+    }
+    const date = new Date(raw);
+    if (!raw || Number.isNaN(date.getTime())) {
+      return null;
+    }
+    return { date, dateOnly: false };
+  }
+
+  return { toDayNumber, summarizeRanges, expensiveThreshold, maxAllowedDays, parseReceivedAt };
 });
