@@ -753,10 +753,17 @@ Things that bite:
 - The range is wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS`, silently falling
   back to a root LIST — which may be slow but should still return results.
 
-Remember the second filter: objects also have to fall inside the requested
-window by **`LastModified`**. If the archive was bulk-copied into S3, every
-object's `LastModified` is the copy date, so searching by original mail date
-finds nothing. Search the copy date, or re-derive your partitioning.
+With a daily `EMAIL_S3_DATE_PREFIX_FORMAT`, the day in the key decides: a
+message under `emails/2024/03/10/` is found by searching 2024-03-10, even
+when the archive was bulk-copied into S3 later and every object's
+`LastModified` is the copy date. The row still shows `LastModified` as its
+time, so migrated mail lists with the copy time.
+
+**`LastModified`** is the test only where the key gives no day: with no date
+format, for a range wider than `EMAIL_S3_MAX_DATE_PREFIX_DAYS` (the root
+LIST), and for a format several days share (such as `%Y/%m/`). In those
+cases a bulk-copied archive is found under its copy date, not the mail date;
+partition it by day to search by mail date.
 
 ### Clock skew
 

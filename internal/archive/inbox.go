@@ -133,18 +133,18 @@ func parallel(ctx context.Context, n int, fn func(i int) error) error {
 	return nil
 }
 
-// listObjects lists every object under the ranges' prefixes whose
-// LastModified falls in one of the windows, deduplicated across prefixes.
-// The window check keeps a message filed under an unexpected prefix out of
-// the result.
+// listObjects lists every object the ranges cover, deduplicated across
+// prefixes: everything under a day partition of a requested day, and, where
+// the key gives no date, what LastModified puts in a window (rangePrefixes).
 func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]Object, int, error) {
 	if len(ranges) == 0 {
 		return nil, 0, nil
 	}
-	windows, prefixes := in.windowsAndPrefixes(ranges)
+	windows, prefixes := in.rangePrefixes(ranges)
 	var rows []Object
 	seen := map[string]bool{}
-	for _, prefix := range prefixes {
+	for _, sp := range prefixes {
+		prefix := sp.prefix
 		token := ""
 		for {
 			if err := ctx.Err(); err != nil {
@@ -155,7 +155,7 @@ func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]Object,
 				return nil, 0, err
 			}
 			for _, obj := range page.Objects {
-				if obj.Key == prefix || seen[obj.Key] || !inWindows(obj.LastModified, windows) {
+				if obj.Key == prefix || seen[obj.Key] || !placed(obj, sp, windows) {
 					continue
 				}
 				seen[obj.Key] = true
@@ -184,7 +184,7 @@ func sortNewestFirst(rows []Row) {
 // ViewPage returns one page of the day view and the cursor for the next,
 // nil on the last page.
 func (in *Inbox) ViewPage(ctx context.Context, ranges []DateRange, pageSize int, cursor *CursorState) ([]Row, *CursorState, int, error) {
-	windows, prefixes := in.windowsAndPrefixes(ranges)
+	windows, prefixes := in.rangePrefixes(ranges)
 	if len(prefixes) == 0 || pageSize <= 0 {
 		return nil, nil, 0, nil
 	}
@@ -200,14 +200,15 @@ func (in *Inbox) ViewPage(ctx context.Context, ranges []DateRange, pageSize int,
 	scanned := 0
 	for len(rows) < pageSize && (len(state.Pending) > 0 || state.PrefixIndex < len(prefixes)) {
 		if len(state.Pending) == 0 {
-			prefix := prefixes[state.PrefixIndex]
+			sp := prefixes[state.PrefixIndex]
+			prefix := sp.prefix
 			page, err := in.store.List(ctx, prefix, state.ContinuationToken, viewPageKeys)
 			if err != nil {
 				return nil, nil, 0, err
 			}
 			state.ContinuationToken = page.NextToken
 			for _, obj := range page.Objects {
-				if obj.Key == prefix || !inWindows(obj.LastModified, windows) {
+				if obj.Key == prefix || !placed(obj, sp, windows) {
 					continue
 				}
 				state.Pending = append(state.Pending, PendingObject{

@@ -53,6 +53,12 @@ func newFake(objects map[string][]byte) *fakeStore {
 	return f
 }
 
+func (f *fakeStore) setModified(key string, at time.Time) {
+	o := f.objects[key]
+	o.modified = at
+	f.objects[key] = o
+}
+
 func (f *fakeStore) List(ctx context.Context, prefix, token string, maxKeys int32) (ListPage, error) {
 	if err := ctx.Err(); err != nil {
 		return ListPage{}, err
@@ -199,20 +205,147 @@ func TestExactSearchStopsAtMaxInListingOrder(t *testing.T) {
 	}
 }
 
-func TestListingFiltersWindowsPrefixesAndDuplicates(t *testing.T) {
+func TestListingFiltersPrefixesAndDuplicates(t *testing.T) {
 	fake := newFake(map[string][]byte{
 		"emails/2026/06/01/":     fixture(t, "hello.eml"), // the prefix itself
 		"emails/2026/06/01/in":   fixture(t, "hello.eml"),
 		"emails/2026/06/01/late": fixture(t, "hello.eml"),
 		"emails/2026/06/02/next": fixture(t, "hello.eml"),
 	})
-	o := fake.objects["emails/2026/06/01/late"]
-	o.modified = day.AddDate(0, 0, 3) // filed under the wrong day
-	fake.objects["emails/2026/06/01/late"] = o
+	fake.setModified("emails/2026/06/01/late", day.AddDate(0, 0, 3)) // copied later: still that day's mail
 	in := New(fake, settings())
-	objs, scanned, err := in.listObjects(context.Background(), []DateRange{oneDay[0], oneDay[0]})
-	if err != nil || scanned != 1 || objs[0].Key != "emails/2026/06/01/in" {
+	// The same day twice, and again inside a wider range: each key once.
+	objs, scanned, err := in.listObjects(context.Background(), []DateRange{oneDay[0], oneDay[0], {Start: day.AddDate(0, 0, -1), End: day}})
+	if err != nil || scanned != 2 || objs[0].Key != "emails/2026/06/01/in" || objs[1].Key != "emails/2026/06/01/late" {
 		t.Fatalf("objs=%+v scanned=%d err=%v", objs, scanned, err)
+	}
+}
+
+func rowKeys(rows []Row) []string {
+	keys := make([]string, len(rows))
+	for i, r := range rows {
+		keys[i] = r.S3Key
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// searchAll runs the three UI searches over ranges and fails unless they
+// agree; it returns the keys they found.
+func searchAll(t *testing.T, in *Inbox, ranges []DateRange) []string {
+	t.Helper()
+	ctx := context.Background()
+	exact, _, err := in.Search(ctx, ranges, ExactQuery{Sender: "reporting"}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fuzzy, _, err := in.SearchFuzzy(ctx, ranges, []string{"hello"}, FuzzyFields{Subject: true}, false, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view []Row
+	var cursor *CursorState
+	for {
+		rows, next, _, err := in.ViewPage(ctx, ranges, 2, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view = append(view, rows...)
+		if cursor = next; cursor == nil {
+			break
+		}
+	}
+	keys := rowKeys(exact)
+	if !reflect.DeepEqual(rowKeys(fuzzy), keys) || !reflect.DeepEqual(rowKeys(view), keys) {
+		t.Fatalf("searches disagree: exact %v, fuzzy %v, view %v", keys, rowKeys(fuzzy), rowKeys(view))
+	}
+	return keys
+}
+
+// A migration, a restore or a late copy rewrites LastModified and never the
+// key: mail filed under a day partition is that day's mail.
+func TestMigratedObjectsBelongToTheirPartitionDay(t *testing.T) {
+	old := time.Date(2024, 3, 10, 0, 0, 0, 0, time.UTC)
+	copied := time.Date(2026, 5, 5, 9, 30, 0, 0, time.UTC)
+	fake := newFake(map[string][]byte{
+		"emails/2024/03/10/migrated":  fixture(t, "hello.eml"),
+		"emails/2024/03/10/migrated2": fixture(t, "hello.eml"),
+		"emails/2024/03/10/migrated3": fixture(t, "hello.eml"),
+		"emails/2024/03/11/next-day":  fixture(t, "hello.eml"),
+		"emails/2026/05/05/native":    fixture(t, "hello.eml"),
+	})
+	for k := range fake.objects {
+		fake.setModified(k, copied)
+	}
+	in := New(fake, settings())
+	want := []string{"emails/2024/03/10/migrated", "emails/2024/03/10/migrated2", "emails/2024/03/10/migrated3"}
+	if got := searchAll(t, in, []DateRange{{Start: old, End: old}}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("2024-03-10: %v", got)
+	}
+	// The copy date finds only what is filed under it.
+	if got := searchAll(t, in, []DateRange{{Start: Day(copied), End: Day(copied)}}); !reflect.DeepEqual(got, []string{"emails/2026/05/05/native"}) {
+		t.Fatalf("2026-05-05: %v", got)
+	}
+	// Overlapping ranges list a partition once.
+	overlapping := []DateRange{{Start: old, End: old}, {Start: old.AddDate(0, 0, -2), End: old.AddDate(0, 0, 1)}}
+	withNext := []string{want[0], want[1], want[2], "emails/2024/03/11/next-day"}
+	if got := searchAll(t, in, overlapping); !reflect.DeepEqual(got, withNext) {
+		t.Fatalf("overlapping: %v", got)
+	}
+}
+
+// Where the key cannot say which day an object belongs to, LastModified is
+// the documented fallback: a flat archive, a range too wide for per-day
+// listings, and a prefix format that several days share.
+func TestUndatedKeysArePlacedByLastModified(t *testing.T) {
+	inDay, outside := received, received.AddDate(0, 0, 40)
+	for name, tc := range map[string]struct {
+		env    map[string]string
+		ranges []DateRange
+		keys   [2]string // modified in the window, modified outside it
+	}{
+		"flat archive": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": ""},
+			ranges: oneDay,
+			keys:   [2]string{"emails/a", "emails/b"},
+		},
+		"range wider than the per-day limit": {
+			env:    map[string]string{"EMAIL_S3_MAX_DATE_PREFIX_DAYS": "3"},
+			ranges: []DateRange{{Start: day.AddDate(0, 0, -5), End: day}},
+			keys:   [2]string{"emails/2026/06/01/a", "emails/2026/06/01/b"},
+		},
+		"per-day listings turned off": {
+			env:    map[string]string{"EMAIL_S3_MAX_DATE_PREFIX_DAYS": "0"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/2026/06/01/a", "emails/2026/06/01/b"},
+		},
+		"monthly prefix": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%Y/%m/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/2026/06/a", "emails/2026/06/b"},
+		},
+		"repeating prefix": {
+			env:    map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": "emails/%d/"},
+			ranges: oneDay,
+			keys:   [2]string{"emails/01/a", "emails/01/b"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{"EMAIL_S3_BUCKET": "test-bucket"}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			s, err := config.FromEnv(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake := newFake(map[string][]byte{tc.keys[0]: fixture(t, "hello.eml"), tc.keys[1]: fixture(t, "hello.eml")})
+			fake.setModified(tc.keys[0], inDay)
+			fake.setModified(tc.keys[1], outside)
+			if got := searchAll(t, New(fake, s), tc.ranges); !reflect.DeepEqual(got, []string{tc.keys[0]}) {
+				t.Fatalf("got %v", got)
+			}
+		})
 	}
 }
 
