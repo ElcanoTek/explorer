@@ -22,7 +22,7 @@ func TestConfigAcceptedReportsWhatWouldBeRefused(t *testing.T) {
 		t.Fatal("the real paths do not check the configuration")
 	}
 
-	writeFile(t, filepath.Join(app, ".env"), "EXPLORER_AUTH_MODE=elcano\nEMAIL_S3_BUCKET=victoria-email-inbox\n"+
+	writeFile(t, filepath.Join(app, ".env"), "EXPLORER_AUTH_MODE=elcano\nEMAIL_S3_BUCKET=my-email-archive\n"+
 		"EXPLORER_SESSION_SECRET=hunter2\nAUTH_SIGNING_PUBKEY="+validPubkey+"\n", 0o600)
 	u, out := testUI()
 	if configAccepted(u, p, "nothing was restarted") {
@@ -94,7 +94,7 @@ func TestDoctorReportsWhatStartupWouldRefuse(t *testing.T) {
 		t.Fatal("dev-mode reported on a deployment")
 	}
 
-	bad := newDoctorFixture(t, strings.Replace(healthyDotenv(), "EMAIL_S3_BUCKET=archive", "EMAIL_S3_BUCKET=victoria-email-inbox", 1)+
+	bad := newDoctorFixture(t, strings.Replace(healthyDotenv(), "EMAIL_S3_BUCKET=archive", "EMAIL_S3_BUCKET=my-email-archive", 1)+
 		"EMAIL_S3_PREFIX=\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n").run(t)
 	c := bad["startup-config"]
 	if c.Status != "fail" {
