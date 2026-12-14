@@ -189,7 +189,9 @@ func (a *API) ListArchivedAttachments(r *http.Request, _ *apitoken.Token, args m
 
 // GetDownloadLink is get_download_link: a signed URL for one attachment
 // (filename) or one body link (url), preferring the link cache's copy. An
-// uncached link comes back as its live URL, which may have expired.
+// uncached link comes back as its live URL, unless its own signature shows it
+// has already expired (link_expired_not_archived); a link whose lifetime it
+// cannot read may still have expired.
 func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[string]any) (Body, error) {
 	key, err := a.s3KeyArg(args)
 	if err != nil {
@@ -219,7 +221,11 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 		}
 		// Fall back to matching filename against get_email's download_links
 		// (for example, archived Amazon DSP S3 reports with 1,500-char URLs).
-		dl, cached, found, lerr := a.inbox.FindCachedPayloadByFilename(ctx, key, filename)
+		e, lerr := a.inbox.ReadAgentEmail(ctx, key)
+		if lerr != nil {
+			return nil, a.readError("get_download_link", lerr)
+		}
+		dl, cached, found, lerr := a.inbox.PayloadByFilename(ctx, e, filename)
 		if errors.Is(lerr, archive.ErrAmbiguousFilename) {
 			return nil, invalidArg("Multiple download links in this email share the filename %q; pass url from get_email's download_links instead.", filename)
 		}
@@ -227,8 +233,7 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 			return nil, a.readError("get_download_link", lerr)
 		}
 		if !found {
-			return nil, apiErr(http.StatusNotFound, "not_found",
-				"No attachment or download link named %q in this email; use a filename from get_email's attachments or download_links.", filename)
+			return nil, filenameNotFound(filename, a.inbox.Filenames(e))
 		}
 		return a.downloadLinkResponse(r, t, dl, cached)
 	}
@@ -243,19 +248,78 @@ func (a *API) GetDownloadLink(r *http.Request, t *apitoken.Token, args map[strin
 	return a.downloadLinkResponse(r, t, dl, cached)
 }
 
+// maxListedFilenames bounds the names a not_found error lists.
+const maxListedFilenames = 50
+
+// filenameNotFound is get_download_link's answer to a filename the email
+// does not have: it names the ones it does have, so the caller can recover
+// in one step instead of guessing again.
+func filenameNotFound(filename string, names []string) *Error {
+	if len(names) == 0 {
+		e := apiErr(http.StatusNotFound, "not_found",
+			"No attachment or download link named %q in this email: this email has no attachments and no download links, "+
+				"so it is probably not the report email. Search again (search_emails or find_latest_report).", filename)
+		e.Details = map[string]any{"available_filenames": []string{}}
+		return e
+	}
+	listed := names
+	more := ""
+	if len(listed) > maxListedFilenames {
+		listed = listed[:maxListedFilenames]
+		more = fmt.Sprintf(" (and %d more)", len(names)-maxListedFilenames)
+	}
+	quoted := make([]string, len(listed))
+	for i, n := range listed {
+		quoted[i] = strconv.Quote(n)
+	}
+	e := apiErr(http.StatusNotFound, "not_found",
+		"No attachment or download link named %q in this email. Its files are: %s%s. Pass one of those as filename.",
+		filename, strings.Join(quoted, ", "), more)
+	e.Details = map[string]any{"available_filenames": listed}
+	return e
+}
+
 func (a *API) downloadLinkResponse(r *http.Request, t *apitoken.Token, dl archive.DownloadLink, cached *archive.CachedObject) (Body, error) {
 	if cached == nil {
-		return Body{
+		expires, known := archive.SignedURLExpiry(dl.FetchURL)
+		if known && !a.now().Before(expires) {
+			return nil, linkExpired(dl, expires)
+		}
+		b := Body{
 			"source": "live", "download_url": dl.FetchURL, "cached": false,
 			"message": "The link archiver holds no copy of this link, so this is the live link from the email. " +
 				"Report links often expire about 48 hours after delivery; if download_url fails, the file is gone.",
-		}, nil
+		}
+		if known {
+			b["link_expires_at"] = expires.Format(time.RFC3339)
+		}
+		return b, nil
 	}
 	extra := Body{"source": "cached", "cached": true, "filename": safeName(cached.Filename), "original_url": dl.URL}
 	if cached.Size > 0 {
 		extra["size_bytes"] = cached.Size
 	}
 	return a.signed(r, t, apitoken.Download{Kind: "cached", Key: cached.Key, Name: cached.Filename}, extra)
+}
+
+// linkExpired is get_download_link's answer for a link the archive never
+// copied whose signature has already expired: handing back the dead URL only
+// led agents to fetch it, get the store's ExpiredToken error and try again.
+func linkExpired(dl archive.DownloadLink, expires time.Time) *Error {
+	what := "This report's link"
+	if dl.Filename != "" {
+		what = fmt.Sprintf("The link for %q", dl.Filename)
+	}
+	e := apiErr(http.StatusGone, "link_expired_not_archived",
+		"%s expired on %s and was never archived, so it cannot be downloaded from this email. "+
+			"Do not retry get_download_link or download_url for it. Get the data another way: the vendor's reporting API, "+
+			"an export from the vendor's UI, or a history file already in the workspace (shared/reports/).",
+		what, expires.UTC().Format("2006-01-02 15:04 UTC"))
+	e.Details = map[string]any{"expired_at": expires.UTC().Format(time.RFC3339), "cached": false}
+	if dl.Filename != "" {
+		e.Details["filename"] = dl.Filename
+	}
+	return e
 }
 
 func (a *API) signed(r *http.Request, t *apitoken.Token, d apitoken.Download, extra Body) (Body, error) {

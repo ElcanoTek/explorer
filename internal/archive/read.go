@@ -268,13 +268,23 @@ var ErrAmbiguousFilename = errors.New("multiple download links share that filena
 // without transcribing 1,500-character presigned URLs. Returns
 // ErrAmbiguousFilename if more than one distinct link matches filename.
 func (in *Inbox) FindCachedPayloadByFilename(ctx context.Context, emailKey, filename string) (link DownloadLink, cached *CachedObject, found bool, err error) {
-	want := strings.TrimSpace(filename)
-	if want == "" {
+	if strings.TrimSpace(filename) == "" {
 		return DownloadLink{}, nil, false, nil
 	}
 	e, err := in.ReadAgentEmail(ctx, emailKey)
 	if err != nil {
 		return DownloadLink{}, nil, false, err
+	}
+	return in.PayloadByFilename(ctx, e, filename)
+}
+
+// PayloadByFilename is FindCachedPayloadByFilename for an email already
+// read, so a caller that also needs the email (to list its file names on a
+// miss) reads it once.
+func (in *Inbox) PayloadByFilename(ctx context.Context, e *AgentEmail, filename string) (link DownloadLink, cached *CachedObject, found bool, err error) {
+	want := strings.TrimSpace(filename)
+	if want == "" {
+		return DownloadLink{}, nil, false, nil
 	}
 	matches := func(l EmailLink, ci bool) bool {
 		eq := func(a, b string) bool {
@@ -340,6 +350,39 @@ func (in *Inbox) FindCachedPayloadByFilename(ctx context.Context, emailKey, file
 		}
 	}
 	return DownloadLink{}, nil, false, nil
+}
+
+// Filenames lists the names get_download_link accepts as filename for this
+// email, in get_email's order: its attachments, then its download links'
+// names (as extracted and as archived), then names only the archiver's
+// manifest records. Each appears once.
+func (in *Inbox) Filenames(e *AgentEmail) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(name string) {
+		if name = strings.TrimSpace(name); name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, a := range e.Attachments {
+		add(a.Filename)
+	}
+	for _, l := range e.Links {
+		add(l.Filename)
+		if l.HasCache && l.Cache.Cached() {
+			add(l.Cache.Filename)
+			add(pathName(l.Cache.ArchiveKey))
+		}
+	}
+	if e.Manifest != nil {
+		for _, ml := range e.Manifest.Links {
+			if ml.Cached() && strings.HasPrefix(ml.ArchiveKey, in.s.ArchivePrefix+"by-url/") {
+				add(pathName(ml.ArchiveKey))
+			}
+		}
+	}
+	return out
 }
 
 func (in *Inbox) resolveEmailLink(ctx context.Context, l EmailLink) (DownloadLink, *CachedObject, bool, error) {

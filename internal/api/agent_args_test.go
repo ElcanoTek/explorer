@@ -4,7 +4,9 @@
 package api
 
 import (
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -53,27 +55,67 @@ func TestFuzzyWithNeitherKeywordsNorQueryIsRefused(t *testing.T) {
 	}
 }
 
-func TestATooWideWindowNamesTheWindowThatFits(t *testing.T) {
+// A client's agent asked for a 75-day quarter and made about 40 refused
+// searches. A too-wide window is still refused (the day caps bound one
+// call's S3 work), but the refusal lists every sub-range to run, and each one
+// is accepted.
+func TestATooWideWindowListsTheSearchesThatCoverIt(t *testing.T) {
 	h := newHarness(t, nil)
-	// Either way round: Explorer orders the bounds, so the suggestion names both.
-	for _, bounds := range [][2]string{{"2026-01-01", "2026-06-01"}, {"2026-06-01", "2026-01-01"}} {
-		status, body := h.post("search_emails_fuzzy", map[string]any{
-			"keywords": []string{"pacing"}, "date_from": bounds[0], "date_to": bounds[1],
-		}, h.raw)
+	type call struct {
+		op      string
+		args    map[string]any
+		maxDays int
+		want    []string // "from..to", newest first
+		total   int
+		ssp     bool
+	}
+	calls := []call{
+		{op: "search_emails", args: map[string]any{"date_from": "2026-07-01", "date_to": "2026-09-13"}, maxDays: 62,
+			want: []string{"2026-07-14..2026-09-13", "2026-07-01..2026-07-13"}, total: 2, ssp: true},
+		// Either way round: Explorer orders the bounds.
+		{op: "search_emails", args: map[string]any{"date_from": "2026-09-13", "date_to": "2026-07-01"}, maxDays: 62,
+			want: []string{"2026-07-14..2026-09-13", "2026-07-01..2026-07-13"}, total: 2, ssp: true},
+		{op: "search_emails_fuzzy", args: map[string]any{"keywords": []string{"pacing"}, "search_fields": []string{"body"},
+			"date_from": "2026-05-01", "date_to": "2026-06-01"}, maxDays: 14,
+			want: []string{"2026-05-19..2026-06-01", "2026-05-05..2026-05-18", "2026-05-01..2026-05-04"}, total: 3, ssp: true},
+		{op: "search_outbox", args: map[string]any{"date_from": "2026-07-01", "date_to": "2026-09-13"}, maxDays: 62,
+			want: []string{"2026-07-14..2026-09-13", "2026-07-01..2026-07-13"}, total: 2},
+		// Far too wide: the newest 12 are listed, with the total.
+		{op: "search_emails", args: map[string]any{"date_from": "2020-01-01", "date_to": "2026-06-01"}, maxDays: 62,
+			total: 38, ssp: true},
+	}
+	for _, c := range calls {
+		status, body := h.post(c.op, c.args, h.raw)
 		msg, _ := body["error"].(string)
-		if status != http.StatusBadRequest || !strings.Contains(msg, "(date_from ") || !strings.Contains(msg, " fits;") {
-			t.Fatalf("%v: %d %v", bounds, status, body)
+		if status != http.StatusBadRequest || body["code"] != "date_window_too_wide" || body["max_days"] != float64(c.maxDays) ||
+			body["sub_range_count"] != float64(c.total) {
+			t.Fatalf("%s %v: %d %v", c.op, c.args, status, body)
 		}
-		words := strings.Fields(strings.SplitN(msg, "(date_from ", 2)[1])
-		from, to := words[0], words[3] // "<from> with date_to <to> fits;"
-		if to != "2026-06-01" {
-			t.Fatalf("%v: suggested date_to %s", bounds, to)
+		if strings.Contains(msg, "reporting API") != c.ssp {
+			t.Errorf("%s: reporting API hint %v: %s", c.op, c.ssp, msg)
 		}
-		status, body = h.post("search_emails_fuzzy", map[string]any{
-			"keywords": []string{"pacing"}, "date_from": from, "date_to": to,
-		}, h.raw)
-		if status != http.StatusOK {
-			t.Fatalf("%v: the suggested window %s..%s was refused: %d %v", bounds, from, to, status, body)
+		ranges := body["sub_ranges"].([]any)
+		if len(ranges) != min(c.total, maxListedSubRanges) {
+			t.Fatalf("%s: %d sub_ranges listed: %v", c.op, len(ranges), ranges)
+		}
+		var got []string
+		for i, r := range ranges {
+			m := r.(map[string]any)
+			got = append(got, m["date_from"].(string)+".."+m["date_to"].(string))
+			if !strings.Contains(msg, got[i]) {
+				t.Errorf("%s: message lacks %s: %s", c.op, got[i], msg)
+			}
+			args := maps.Clone(c.args)
+			args["date_from"], args["date_to"] = m["date_from"], m["date_to"]
+			if status, body := h.post(c.op, args, h.raw); status != http.StatusOK {
+				t.Fatalf("%s: listed sub-range %s refused: %d %v", c.op, got[i], status, body)
+			}
+		}
+		if c.want != nil && !slices.Equal(got, c.want) {
+			t.Errorf("%s %v: sub_ranges %v, want %v", c.op, c.args, got, c.want)
+		}
+		if c.total > maxListedSubRanges && (got[0] != "2026-04-01..2026-06-01" || !strings.Contains(msg, "the 12 newest")) {
+			t.Errorf("truncated listing: %v %s", got, msg)
 		}
 	}
 }
