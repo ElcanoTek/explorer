@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/ElcanoTek/explorer/internal/centralauth"
 )
 
 // ExitConfig is the exit status of `explorer serve` when the configuration
@@ -74,6 +76,7 @@ func (s Settings) Validate() error {
 	var p ValidationErrors
 	add := func(format string, args ...any) { p = append(p, fmt.Sprintf(format, args...)) }
 	s.validateEverywhere(add)
+	s.validateCentral(add)
 	if !s.DevMode {
 		s.validateStorage(add)
 		s.validateSession(add)
@@ -184,9 +187,12 @@ func (s Settings) validateSession(add addProblem) {
 	}
 }
 
-// validateAuth: the signing keys both modes verify with, then the selected
-// provider's own settings.
+// validateAuth: Elcano mode's verification key and login URL. Central mode
+// is validateCentral.
 func (s Settings) validateAuth(add addProblem) {
+	if s.AuthMode != "elcano" {
+		return
+	}
 	if s.AuthSigningPubkey == "" {
 		add("AUTH_SIGNING_PUBKEY is not set; it is the auth service's public key (run 'auth pubkey' on the auth host)")
 	} else if !ed25519Key(s.AuthSigningPubkey) {
@@ -198,27 +204,49 @@ func (s Settings) validateAuth(add addProblem) {
 			break
 		}
 	}
-	switch s.AuthMode {
-	case "elcano":
-		if !httpsURL(s.AuthLoginURL) {
-			add("AUTH_LOGIN_URL must be an https:// URL")
-		}
-	case "central":
-		if !httpsURL(s.AuthIssuerURL) {
-			add("AUTH_ISSUER_URL must be an https:// URL")
-		}
-		if !httpsURL(s.PublicURL) {
-			add("EXPLORER_PUBLIC_URL must be an https:// URL")
-		}
-		if strings.TrimSpace(s.AuthClientID) == "" {
-			add("AUTH_CLIENT_ID is not set")
-		}
-		if strings.TrimSpace(s.AuthClientSecret) == "" {
-			add("AUTH_CLIENT_SECRET is not set")
-		}
+	if !httpsURL(s.AuthLoginURL) {
+		add("AUTH_LOGIN_URL must be an https:// URL")
+	}
+}
+
+// validateCentral is everything the central provider refuses when the
+// service builds it (web.newCentralProvider): the auth client's own rules
+// for the issuer and public origins, client id, client secret and HTTP
+// timeout (centralauth.ValidateClientSettings, the function NewClient
+// itself runs), the signing keys, the cookie and session-secret rules, and
+// the access database path. It applies in development mode too, because
+// the provider applies it there: a configuration this gate accepts must
+// never be one the service then fails to start on.
+func (s Settings) validateCentral(add addProblem) {
+	if s.AuthMode != "central" {
+		return
+	}
+	for _, err := range centralauth.ValidateClientSettings(centralauth.ClientOptions{
+		IssuerURL: s.AuthIssuerURL, PublicURL: s.PublicURL, ClientID: s.AuthClientID, ClientSecret: s.AuthClientSecret,
+		TimeoutRaw: s.AuthHTTPTimeoutRaw, AllowInsecureHTTP: s.AuthAllowInsecureHTTP,
+	}) {
+		add("%s", err.Error())
+	}
+	if err := centralauth.RequireSigningKeys(s.SigningKeys()); err != nil {
+		add("%s", err.Error())
+	}
+	if s.AccessDB == "" || strings.ContainsAny(s.AccessDB, "?#") {
+		add("EXPLORER_ACCESS_DB must be a file path")
+	}
+	if !s.DevMode {
+		// The deployment rules already demand Secure cookies and a real
+		// session secret, more strictly than the provider does.
 		if !s.AuthCookieSecure {
 			add("EXPLORER_AUTH_COOKIE_SECURE must stay on outside development mode")
 		}
+		return
+	}
+	if (!s.AuthCookieSecure || !s.UICookieSecure) && !s.AuthAllowInsecureHTTP {
+		add("central mode needs Secure app and UI cookies (EXPLORER_AUTH_COOKIE_SECURE, EXPLORER_UI_COOKIE_SECURE) " +
+			"unless AUTH_ALLOW_INSECURE_HTTP=1")
+	}
+	if s.SessionSecret == "" || s.SessionSecret == DevSessionSecret {
+		add("central mode needs a generated EXPLORER_SESSION_SECRET, in development mode too: openssl rand -hex 32")
 	}
 }
 

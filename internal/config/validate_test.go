@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ElcanoTek/explorer/internal/centralauth"
 )
 
 const (
@@ -16,7 +18,7 @@ const (
 	testSecret  = "5f1c0e9a7b3d4426819fa0c2de7b6453a1f09e8d7c6b5a4938271605f4e3d2c1"
 	testAWSKey  = "AKIAIOSFODNN7EXAMPLE"
 	testAWSPass = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	testClient  = "client-secret-0f9e8d7c6b5a49382716"
+	testClient  = "0f9e8d7c6b5a493827160f9e8d7c6b5a49382716"
 )
 
 // elcanoEnv is a complete Elcano-mode deployment; state files live in dir.
@@ -150,16 +152,32 @@ func TestUnsafeOrIncompleteDeploymentsAreRefused(t *testing.T) {
 		"elcano with no login host": {with(elcano, "AUTH_LOGIN_URL", "https://"), "AUTH_LOGIN_URL must be an https:// URL"},
 		"login URL with a password": {with(elcano, "AUTH_LOGIN_URL", "https://u:p@auth.example.com"), "AUTH_LOGIN_URL must be an https:// URL"},
 
-		// Central mode.
-		"central without a key":       {with(central, "AUTH_SIGNING_PUBKEY", "<unset>"), "AUTH_SIGNING_PUBKEY is not set"},
-		"central without an issuer":   {with(central, "AUTH_ISSUER_URL", "<unset>"), "AUTH_ISSUER_URL must be an https:// URL"},
-		"central with an http issuer": {with(central, "AUTH_ISSUER_URL", "http://auth.example.com"), "AUTH_ISSUER_URL must be an https:// URL"},
-		"central without public URL":  {with(central, "EXPLORER_PUBLIC_URL", "<unset>"), "EXPLORER_PUBLIC_URL must be an https:// URL"},
-		"central without a client id": {with(central, "AUTH_CLIENT_ID", " "), "AUTH_CLIENT_ID is not set"},
-		"central without a secret":    {with(central, "AUTH_CLIENT_SECRET", "<unset>"), "AUTH_CLIENT_SECRET is not set"},
-		"central, relative database":  {with(central, "EXPLORER_ACCESS_DB", "access.db"), "EXPLORER_ACCESS_DB must be an absolute file path"},
-		"central, blank database":     {with(central, "EXPLORER_ACCESS_DB", ""), "EXPLORER_ACCESS_DB must be an absolute file path"},
-		"relative token database":     {with(elcano, "EXPLORER_API_TOKEN_DB", "tokens.db"), "EXPLORER_API_TOKEN_DB must be an absolute file path"},
+		// Central mode: the auth client's own rules (centralauth), so the
+		// gate refuses whatever building the provider would refuse.
+		"central without a key":        {with(central, "AUTH_SIGNING_PUBKEY", "<unset>"), "AUTH_SIGNING_PUBKEY is required in central mode"},
+		"central with a bad key":       {with(central, "AUTH_SIGNING_PUBKEY", "not!!base64"), "AUTH_SIGNING_PUBKEY is not valid base64"},
+		"central with a short key":     {with(central, "AUTH_SIGNING_PUBKEY", "c2hvcnQ="), "AUTH_SIGNING_PUBKEY must decode to a 32-byte Ed25519 key"},
+		"central without an issuer":    {with(central, "AUTH_ISSUER_URL", "<unset>"), "AUTH_ISSUER_URL must be an HTTPS origin"},
+		"central with an http issuer":  {with(central, "AUTH_ISSUER_URL", "http://auth.example.com"), "AUTH_ISSUER_URL must be an HTTPS origin"},
+		"issuer URL with a path":       {with(central, "AUTH_ISSUER_URL", "https://auth.example.com/realms/acme"), "AUTH_ISSUER_URL must be an HTTPS origin without a path or query"},
+		"issuer URL with a query":      {with(central, "AUTH_ISSUER_URL", "https://auth.example.com?tenant=acme"), "AUTH_ISSUER_URL must be an HTTPS origin without a path or query"},
+		"issuer URL with credentials":  {with(central, "AUTH_ISSUER_URL", "https://u:p@auth.example.com"), "AUTH_ISSUER_URL must be an HTTPS origin"},
+		"central without public URL":   {with(central, "EXPLORER_PUBLIC_URL", "<unset>"), "EXPLORER_PUBLIC_URL must be an HTTPS origin"},
+		"public URL with a path":       {with(central, "EXPLORER_PUBLIC_URL", "https://explorer.example.com/app"), "EXPLORER_PUBLIC_URL must be an HTTPS origin without a path or query"},
+		"central without a client id":  {with(central, "AUTH_CLIENT_ID", " "), "AUTH_CLIENT_ID must be 1-128 characters"},
+		"client id with a colon":       {with(central, "AUTH_CLIENT_ID", "explorer:prod"), "AUTH_CLIENT_ID must be 1-128 characters"},
+		"central without a secret":     {with(central, "AUTH_CLIENT_SECRET", "<unset>"), "AUTH_CLIENT_SECRET must contain at least 32 bytes"},
+		"short client secret":          {with(central, "AUTH_CLIENT_SECRET", "abc"), "AUTH_CLIENT_SECRET must contain at least 32 bytes"},
+		"31-byte client secret":        {with(central, "AUTH_CLIENT_SECRET", strings.Repeat("s", 31)), "AUTH_CLIENT_SECRET must contain at least 32 bytes"},
+		"client secret with a colon":   {with(central, "AUTH_CLIENT_SECRET", testClient+":x"), "AUTH_CLIENT_SECRET must be at most 256 characters without ':'"},
+		"non-numeric HTTP timeout":     {with(central, "AUTH_HTTP_TIMEOUT_SECONDS", "soon"), "AUTH_HTTP_TIMEOUT_SECONDS must be a number"},
+		"zero HTTP timeout":            {with(central, "AUTH_HTTP_TIMEOUT_SECONDS", "0"), "AUTH_HTTP_TIMEOUT_SECONDS must be between 0 and 60"},
+		"negative HTTP timeout":        {with(central, "AUTH_HTTP_TIMEOUT_SECONDS", "-5"), "AUTH_HTTP_TIMEOUT_SECONDS must be between 0 and 60"},
+		"HTTP timeout over a minute":   {with(central, "AUTH_HTTP_TIMEOUT_SECONDS", "600"), "AUTH_HTTP_TIMEOUT_SECONDS must be between 0 and 60"},
+		"access database with a query": {with(central, "EXPLORER_ACCESS_DB", "/var/lib/explorer/access.db?mode=ro"), "EXPLORER_ACCESS_DB must be"},
+		"central, relative database":   {with(central, "EXPLORER_ACCESS_DB", "access.db"), "EXPLORER_ACCESS_DB must be an absolute file path"},
+		"central, blank database":      {with(central, "EXPLORER_ACCESS_DB", ""), "EXPLORER_ACCESS_DB must be an absolute file path"},
+		"relative token database":      {with(elcano, "EXPLORER_API_TOKEN_DB", "tokens.db"), "EXPLORER_API_TOKEN_DB must be an absolute file path"},
 
 		// Numbers.
 		"zero search days":       {with(elcano, "EMAIL_S3_MAX_DATE_PREFIX_DAYS", "0"), "EMAIL_S3_MAX_DATE_PREFIX_DAYS must be from 1 to 3660"},
@@ -181,6 +199,63 @@ func TestUnsafeOrIncompleteDeploymentsAreRefused(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error %q does not say %q", name, err, tc.want)
+		}
+	}
+}
+
+// The gate and the service agree: what Validate accepts in central mode,
+// the auth client accepts; what the auth client refuses, Validate refuses.
+// (`explorer restart` trusts this before it stops a working service.)
+func TestCentralVerdictMatchesTheAuthClient(t *testing.T) {
+	dir := t.TempDir()
+	options := func(s Settings) centralauth.ClientOptions {
+		return centralauth.ClientOptions{IssuerURL: s.AuthIssuerURL, PublicURL: s.PublicURL, ClientID: s.AuthClientID,
+			ClientSecret: s.AuthClientSecret, TimeoutRaw: s.AuthHTTPTimeoutRaw, AllowInsecureHTTP: s.AuthAllowInsecureHTTP}
+	}
+	dev := func(changes ...string) map[string]string {
+		return with(with(centralEnv(dir), "EXPLORER_DEV_MODE", "1"), changes...)
+	}
+	for name, env := range map[string]map[string]string{
+		"complete":                 centralEnv(dir),
+		"timeout unset":            with(centralEnv(dir), "AUTH_HTTP_TIMEOUT_SECONDS", "<unset>"),
+		"blank timeout (default)":  with(centralEnv(dir), "AUTH_HTTP_TIMEOUT_SECONDS", ""),
+		"fractional timeout":       with(centralEnv(dir), "AUTH_HTTP_TIMEOUT_SECONDS", "2.5"),
+		"trailing slash on origin": with(centralEnv(dir), "AUTH_ISSUER_URL", "https://auth.example.com/"),
+		"short secret":             with(centralEnv(dir), "AUTH_CLIENT_SECRET", "abc"),
+		"issuer with a path":       with(centralEnv(dir), "AUTH_ISSUER_URL", "https://auth.example.com/oidc"),
+		"public URL with a path":   with(centralEnv(dir), "EXPLORER_PUBLIC_URL", "https://explorer.example.com/x"),
+		"bad timeout":              with(centralEnv(dir), "AUTH_HTTP_TIMEOUT_SECONDS", "61"),
+		"dev: complete":            dev(),
+		"dev: plain http":          dev("AUTH_ALLOW_INSECURE_HTTP", "1", "AUTH_ISSUER_URL", "http://localhost:9000", "EXPLORER_PUBLIC_URL", "http://localhost:8080", "EXPLORER_AUTH_COOKIE_SECURE", "0", "EXPLORER_UI_COOKIE_SECURE", "0"),
+		"dev: short secret":        dev("AUTH_CLIENT_SECRET", "abc"),
+		"dev: issuer with a path":  dev("AUTH_ISSUER_URL", "https://auth.example.com/oidc"),
+		"dev: bad timeout":         dev("AUTH_HTTP_TIMEOUT_SECONDS", "never"),
+	} {
+		s, err := FromEnv(env)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		_, clientErr := centralauth.NewClient(options(s))
+		verdict := s.Validate()
+		if clientErr != nil && (verdict == nil || !strings.Contains(verdict.Error(), clientErr.Error())) {
+			t.Errorf("%s: the auth client refuses (%v) but the gate says %v", name, clientErr, verdict)
+		}
+		if clientErr == nil && verdict != nil {
+			t.Errorf("%s: the auth client accepts but the gate refuses: %v", name, verdict)
+		}
+	}
+	// Development mode does not excuse what the central provider refuses.
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"no signing key":           {dev("AUTH_SIGNING_PUBKEY", "<unset>"), "AUTH_SIGNING_PUBKEY is required in central mode"},
+		"placeholder secret":       {dev("EXPLORER_SESSION_SECRET", "<unset>"), "central mode needs a generated EXPLORER_SESSION_SECRET"},
+		"insecure cookie, no flag": {dev("EXPLORER_AUTH_COOKIE_SECURE", "0"), "central mode needs Secure app and UI cookies"},
+		"http issuer, no flag":     {dev("AUTH_ISSUER_URL", "http://localhost:9000"), "AUTH_ISSUER_URL must be an HTTPS origin"},
+	} {
+		if err := validate(t, tc.env); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("development mode, %s: %v", name, err)
 		}
 	}
 }

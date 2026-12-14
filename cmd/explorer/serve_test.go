@@ -58,6 +58,11 @@ func TestCheckConfigAcceptsACompleteDeployment(t *testing.T) {
 // Each of these used to start a half-working service; now the start is
 // refused with the sysexits configuration status and one line per problem.
 func TestServeRefusesUnsafeConfiguration(t *testing.T) {
+	central := "EXPLORER_AUTH_MODE=central\nAUTH_ISSUER_URL=https://auth.example.com\nEXPLORER_PUBLIC_URL=https://explorer.example.com\n" +
+		"AUTH_CLIENT_ID=explorer\nAUTH_CLIENT_SECRET=" + serveSecret + "\nAUTH_HTTP_TIMEOUT_SECONDS=10\nEXPLORER_AUTH_COOKIE_SECURE=1\n"
+	if code, _, errOut := checkConfigIn(t, central); code != 0 {
+		t.Fatalf("a complete central deployment was refused: %s", errOut)
+	}
 	for name, tc := range map[string]struct{ extra, want string }{
 		"no bucket":              {"EMAIL_S3_BUCKET=\n", "EMAIL_S3_BUCKET is not set"},
 		"python default bucket":  {"EMAIL_S3_BUCKET=victoria-email-inbox\n", "EMAIL_S3_BUCKET is still an example value"},
@@ -70,9 +75,16 @@ func TestServeRefusesUnsafeConfiguration(t *testing.T) {
 		"insecure cookie":        {"EXPLORER_UI_COOKIE_SECURE=0\n", "EXPLORER_UI_COOKIE_SECURE must stay on"},
 		"http login URL":         {"AUTH_LOGIN_URL=http://auth.example.com\n", "AUTH_LOGIN_URL must be an https:// URL"},
 		"half a credential pair": {"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n", "must be set together"},
-		"central, nothing else":  {"EXPLORER_AUTH_MODE=central\n", "AUTH_ISSUER_URL must be an https:// URL"},
-		"not a number":           {"EMAIL_SEARCH_JOB_MAX_SECONDS=soon\n", "EMAIL_SEARCH_JOB_MAX_SECONDS must be an integer"},
-		"out of range":           {"EMAIL_S3_MAX_DATE_PREFIX_DAYS=0\n", "EMAIL_S3_MAX_DATE_PREFIX_DAYS must be from 1"},
+		"central, nothing else":  {"EXPLORER_AUTH_MODE=central\n", "AUTH_ISSUER_URL must be an HTTPS origin"},
+		// What the central auth client refuses is refused here, with the
+		// configuration status, not discovered after the service is stopped.
+		"central, short client secret":  {central + "AUTH_CLIENT_SECRET=abc\n", "AUTH_CLIENT_SECRET must contain at least 32 bytes"},
+		"central, issuer with a path":   {central + "AUTH_ISSUER_URL=https://auth.example.com/realms/acme\n", "AUTH_ISSUER_URL must be an HTTPS origin without a path or query"},
+		"central, public URL path":      {central + "EXPLORER_PUBLIC_URL=https://explorer.example.com/app\n", "EXPLORER_PUBLIC_URL must be an HTTPS origin without a path or query"},
+		"central, bad HTTP timeout":     {central + "AUTH_HTTP_TIMEOUT_SECONDS=soon\n", "AUTH_HTTP_TIMEOUT_SECONDS must be a number"},
+		"central, endless HTTP timeout": {central + "AUTH_HTTP_TIMEOUT_SECONDS=600\n", "AUTH_HTTP_TIMEOUT_SECONDS must be between 0 and 60"},
+		"not a number":                  {"EMAIL_SEARCH_JOB_MAX_SECONDS=soon\n", "EMAIL_SEARCH_JOB_MAX_SECONDS must be an integer"},
+		"out of range":                  {"EMAIL_S3_MAX_DATE_PREFIX_DAYS=0\n", "EMAIL_S3_MAX_DATE_PREFIX_DAYS must be from 1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, out, errOut := checkConfigIn(t, tc.extra)

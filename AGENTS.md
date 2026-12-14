@@ -209,7 +209,10 @@ in ElcanoTek/flag, not patched here.
   it (`Paths.CheckConfig`) before touching the running service. Development
   defaults (no bucket, the placeholder session secret, no signing key,
   non-Secure cookies) need the explicit `EXPLORER_DEV_MODE=1`. Problems name
-  the setting and the rule, never a value. A new load-bearing setting gets a
+  the setting and the rule, never a value. Whatever `web.New` would refuse
+  must be refused there first (central mode reuses
+  `centralauth.ValidateClientSettings`), or a restart stops a working service
+  for a start that fails. A new load-bearing setting gets a
   rule there and a row in docs/DEPLOYMENT.md "Startup validation".
 - **Install trust boundary**: root owns the checkout, `/opt/explorer`, the
   binary and the build cache; the service user owns only the dotenv files and
