@@ -468,6 +468,14 @@ func (d *doctor) checkCaddy(ctx context.Context) {
 		d.add("caddy-protocols", !caddyServesHTTP3(text), "Caddy serves HTTP/1.1 and HTTP/2 only",
 			"Caddy advertises HTTP/3 but the firewall opens only TCP 443 — add `servers { protocols h1 h2 }` to the global options block of "+global+" (or rerun bootstrap), then explorer tls reload", true)
 	}
+	if raw, err := os.ReadFile(snippet); err == nil { //nolint:gosec // G304: the marker-owned site file planCaddySite found.
+		if logs, redacted := caddyAccessLogRedaction(string(raw)); logs {
+			d.add("caddy-log-redaction", redacted, "Caddy's access log drops query strings",
+				"Caddy's access log in "+snippet+" records full URLs, and Explorer's query strings carry search terms, "+
+					"S3 keys and attachment names — replace its `log` block with the redacting one "+
+					"(docs/DEPLOYMENT.md, \"Logs, audit and retention\"; or rerun bootstrap), then: explorer tls reload", true)
+		}
+	}
 	if host == "" {
 		return
 	}

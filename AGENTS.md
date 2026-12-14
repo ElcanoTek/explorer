@@ -200,6 +200,14 @@ in ElcanoTek/flag, not patched here.
   `application/octet-stream`.
 - **`isAllowedS3Key`** is the S3 prefix boundary for the `s3_key` parameter; do
   not loosen it without a test proving the new bound.
+- **Logs carry the path, never the query.** Query strings hold search terms,
+  S3 keys, attachment names and download tickets. The request log in
+  `internal/web/server.go` logs `r.URL.Path` only, and the Caddy site
+  (`deploy/explorer.caddy`) cuts the logged URI at `?` and drops Referer,
+  Location, cookies and Authorization (`caddyAccessLogRedaction`, doctor's
+  `caddy-log-redaction`). What is logged and for how long is written down in
+  docs/DEPLOYMENT.md "Logs, audit and retention"; a new log line or stored
+  record gets a row there.
 - **Auth fails closed**: every verifier failure path in `internal/auth` /
   `internal/centralauth` returns "logged out" (nil / an error), never a
   partial identity.

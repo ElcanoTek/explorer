@@ -278,6 +278,52 @@ func proxiesTo(v any, upstream string) bool {
 	return false
 }
 
+// caddyAccessLogRedaction reads a site file and reports whether it writes an
+// access log (a `log` directive directly inside a site block) and, if so,
+// whether every such log cuts the query string out of the logged URI.
+// Explorer's query strings carry search terms, senders, subjects, S3 keys,
+// attachment names and signed download tickets, so an access log may keep
+// the path only. A filter on request>uri counts when it removes the field
+// (delete) or rewrites it (regexp); the per-parameter `query` filter does
+// not, because it only covers the names it lists.
+func caddyAccessLogRedaction(text string) (logs, redacted bool) {
+	redacted = true
+	depth, logDepth, found := 0, -1, false
+	for _, line := range strings.Split(text, "\n") {
+		code := caddyCode(line)
+		if code == "" {
+			continue
+		}
+		fields := strings.Fields(code)
+		opens := strings.HasSuffix(code, "{")
+		switch {
+		case logDepth < 0 && depth == 1 && fields[0] == "log":
+			logs = true
+			if !opens {
+				redacted = false // a bare `log`: Caddy's default format, whole URI
+				continue
+			}
+			logDepth, found = depth, false
+		case logDepth >= 0 && len(fields) >= 2 && fields[0] == "request>uri" &&
+			(fields[1] == "delete" || fields[1] == "regexp"):
+			found = true
+		}
+		if opens {
+			depth++
+		}
+		if fields[0] == "}" {
+			depth--
+			if logDepth >= 0 && depth == logDepth {
+				redacted, logDepth = redacted && found, -1
+			}
+		}
+	}
+	if logDepth >= 0 {
+		redacted = false // unterminated block: do not vouch for it
+	}
+	return logs, logs && redacted
+}
+
 // caddySiteHost finds the installed Explorer site block the way bootstrap
 // would place it, and returns its path and hostname ("" when none).
 func caddySiteHost(caddyfile string) (string, string) {
