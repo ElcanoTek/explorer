@@ -755,8 +755,14 @@ input.custom-datepicker[readonly] {
   opacity: 0.82;
 }
 
+/* A sender's HTML lives inside Explorer's page (here and in the inbox detail
+   panel). The sanitizer drops its styles and classes; containment is the
+   second lock: nothing in it can be positioned or painted outside this box,
+   so it cannot cover Explorer's own controls. Wide content scrolls. */
 .body-preview-html.message-body {
   white-space: normal;
+  contain: layout paint;
+  overflow: auto;
 }
 
 .body-preview-html.message-body,

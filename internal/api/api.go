@@ -215,6 +215,10 @@ func (a *API) PublicHost() string {
 	return strings.ToLower(host)
 }
 
+// DevMode reports EXPLORER_DEV_MODE=1, under which the MCP Origin check
+// also accepts loopback origins.
+func (a *API) DevMode() bool { return a.settings.DevMode }
+
 // withDeadline bounds one call by EXPLORER_API_MAX_SECONDS.
 func (a *API) withDeadline(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(r.Context(), time.Duration(a.settings.APIMaxSeconds)*time.Second)

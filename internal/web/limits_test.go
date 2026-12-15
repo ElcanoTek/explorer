@@ -50,7 +50,7 @@ func TestSearchConcurrencyIsBounded(t *testing.T) {
 	signIn := func(email string) {
 		e.setCookie("elcano_auth", mintElcano(e.priv, email, time.Now().Add(time.Hour)))
 	}
-	search := func(sender string) response { return e.get("/?run_search=1&mode=exact&sender=" + sender) }
+	search := func(sender string) response { return e.search("run_search=1&mode=exact&sender=" + sender) }
 
 	signIn("alice@example.com")
 	first := search("a")
@@ -92,7 +92,7 @@ func TestSearchConcurrencyIsBounded(t *testing.T) {
 
 	// Cancelling a running search ends its scan and frees its slot.
 	signIn("alice@example.com")
-	cancel := e.get(first.Header.Get("Location") + "&cancel_search=1")
+	cancel := e.search(strings.TrimPrefix(first.Header.Get("Location"), "/?") + "&cancel_search=1")
 	if cancel.StatusCode != http.StatusSeeOther {
 		t.Fatalf("cancel: %d", cancel.StatusCode)
 	}
@@ -213,7 +213,7 @@ func TestSearchInputBounds(t *testing.T) {
 		t.Fatalf("a refused search ran: active %d, listings %d", n, e.store.listCount())
 	}
 	// At the bound is fine.
-	if ok := e.get("/?run_search=1&mode=exact&sender=" + strings.Repeat("a", maxFilterChars)); ok.StatusCode != http.StatusSeeOther {
+	if ok := e.search("run_search=1&mode=exact&sender=" + strings.Repeat("a", maxFilterChars)); ok.StatusCode != http.StatusSeeOther {
 		t.Errorf("filter at the bound: %d", ok.StatusCode)
 	}
 	for _, path := range []string{"/", "/outbox"} {
@@ -221,6 +221,13 @@ func TestSearchInputBounds(t *testing.T) {
 		if long.StatusCode != http.StatusRequestURITooLong {
 			t.Errorf("%s with an over-long query: %d", path, long.StatusCode)
 		}
+	}
+	// The search form's POST body has the same bound, and must be a form.
+	if big := e.search("run_search=1&mode=exact&x=" + strings.Repeat("a", maxSearchQueryBytes)); big.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("search form over the bound: %d", big.StatusCode)
+	}
+	if notForm := e.do(http.MethodPost, "/", nil); notForm.StatusCode != http.StatusUnsupportedMediaType {
+		t.Errorf("POST without a form body: %d", notForm.StatusCode)
 	}
 	if resp := e.get("/outbox?mode=exact&run_search=1&sent_by=" + strings.Repeat("a", maxFilterChars+1)); !strings.Contains(resp.body, "Sent by filter is too long") {
 		t.Errorf("outbox sent_by bound not enforced")
@@ -260,11 +267,11 @@ func TestOnlyIdenticalSearchesShareAJob(t *testing.T) {
 	gate := make(chan struct{})
 	e.store.listGate = gate
 	t.Cleanup(func() { close(gate) })
-	first := jobParam(t, e.get("/?run_search=1&mode=exact&subject=Invoice"))
-	if same := jobParam(t, e.get("/?run_search=1&mode=exact&subject=invoice")); same != first {
+	first := jobParam(t, e.search("run_search=1&mode=exact&subject=Invoice"))
+	if same := jobParam(t, e.search("run_search=1&mode=exact&subject=invoice")); same != first {
 		t.Errorf("the same search in another case started a second job")
 	}
-	if spaced := jobParam(t, e.get("/?run_search=1&mode=exact&subject=%20Invoice")); spaced == first {
+	if spaced := jobParam(t, e.search("run_search=1&mode=exact&subject=%20Invoice")); spaced == first {
 		t.Fatal("a search for \" Invoice\" was given the running job for \"Invoice\"")
 	}
 	if n := e.srv.searches.Active(); n != 2 {

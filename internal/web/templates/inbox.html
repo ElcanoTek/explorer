@@ -61,7 +61,14 @@
     </a>
   </div>
 
-  <form method="get" action="/" class="filters" id="search-form" data-max-days="{{.MaxSearchDays}}" data-max-body-days="{{.MaxBodySearchDays}}">
+  {{- /* View lists one day and stays a GET. Exact and fuzzy start a
+         background S3 search, which only a same-origin POST carrying the
+         CSRF token may do; the server answers with a redirect to the job's
+         GET page. */}}
+  <form method="{{if eq .Mode "view"}}get{{else}}post{{end}}" action="/" class="filters" id="search-form" data-max-days="{{.MaxSearchDays}}" data-max-body-days="{{.MaxBodySearchDays}}">
+    {{- if ne .Mode "view"}}
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
+    {{- end}}
     <input type="hidden" name="run_search" value="1" />
     <input type="hidden" name="mode" value="{{.Mode}}" />
 
@@ -187,6 +194,12 @@
 </section>
 {{- end}}
 
+{{- if .ReadyToRun}}
+<section class="card">
+  <p class="subtle">This search has not run yet. Check the options above, then press {{if eq .Mode "exact"}}Search reports{{else}}Run fuzzy search{{end}} to run it.</p>
+</section>
+{{- end}}
+
 {{- if .CursorExpired}}
 <section class="card">
   <p class="subtle">That previous page expired. Showing fresh results from the beginning.</p>
@@ -200,7 +213,8 @@
   <p class="subtle" id="search-progress-elapsed">Elapsed: {{.PendingSeconds}}s</p>
   <p class="subtle">Tip: keep this tab open. You can safely continue using other tabs while this runs.</p>
   {{- if and .CancelParams (ne .SearchStatus "cancelling")}}
-  <form method="get" action="/" class="pager-form" data-loading-form>
+  <form method="post" action="/" class="pager-form" data-loading-form>
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
     {{- template "hidden_fields" .CancelParams}}
     <button class="btn btn-secondary" type="submit" data-loading-text="Cancelling...">Cancel search</button>
   </form>

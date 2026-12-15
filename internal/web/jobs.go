@@ -19,10 +19,15 @@ import (
 // Long searches run in the background so a page can poll them, show an
 // elapsed counter and offer Cancel. Jobs and view cursors live in memory
 // only, scoped to the browser that started them and dropped after 15 idle
-// minutes.
+// minutes, or sooner when the store is full (maxRetainedJobs,
+// maxRetainedCursors).
 const (
 	searchJobTTL  = 15 * time.Minute
 	viewCursorTTL = 15 * time.Minute
+	// maxRetainedJobs and maxRetainedCursors bound the store whatever the
+	// traffic: past them the oldest finished job or the oldest cursor goes.
+	maxRetainedJobs    = 256
+	maxRetainedCursors = 2048
 )
 
 type jobStatus string
@@ -89,7 +94,10 @@ func newID() string {
 func (s *jobStore) prune() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	s.pruneLocked(s.now())
+}
+
+func (s *jobStore) pruneLocked(now time.Time) {
 	for id, j := range s.jobs {
 		if !j.expiresAt.After(now) {
 			if j.cancel != nil {
@@ -102,6 +110,51 @@ func (s *jobStore) prune() {
 		if !c.expiresAt.After(now) {
 			delete(s.cursors, id)
 		}
+	}
+}
+
+// makeRoomForJobLocked keeps the store under maxRetainedJobs before a job
+// is added: expired entries go first, then finished jobs, oldest first. A
+// running job is never evicted (the concurrency limit already bounds those,
+// far below the cap); its results are what someone is waiting for.
+func (s *jobStore) makeRoomForJobLocked(now time.Time) {
+	if len(s.jobs) < maxRetainedJobs {
+		return
+	}
+	s.pruneLocked(now)
+	for len(s.jobs) >= maxRetainedJobs {
+		oldest := ""
+		for id, j := range s.jobs {
+			if j.Status == jobRunning || j.Status == jobCancelling {
+				continue
+			}
+			if oldest == "" || j.CompletedAt.Before(s.jobs[oldest].CompletedAt) {
+				oldest = id
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(s.jobs, oldest)
+	}
+}
+
+// makeRoomForCursorLocked keeps the store under maxRetainedCursors before a
+// cursor is added: expired cursors go first, then the oldest. A page whose
+// cursor went starts again from the first page and says so.
+func (s *jobStore) makeRoomForCursorLocked(now time.Time) {
+	if len(s.cursors) < maxRetainedCursors {
+		return
+	}
+	s.pruneLocked(now)
+	for len(s.cursors) >= maxRetainedCursors {
+		oldest := ""
+		for id, c := range s.cursors {
+			if oldest == "" || c.expiresAt.Before(s.cursors[oldest].expiresAt) {
+				oldest = id
+			}
+		}
+		delete(s.cursors, oldest)
 	}
 }
 
@@ -131,6 +184,7 @@ func (s *jobStore) start(signature, owner, caller string, maxRuntime time.Durati
 		s.mu.Unlock()
 		return "", err
 	}
+	s.makeRoomForJobLocked(now)
 	id := newID()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	ctx, stopTimer := context.WithTimeoutCause(ctx, maxRuntime, errTimeout)
@@ -218,7 +272,9 @@ func (s *jobStore) stashCursor(state *archive.CursorState, signature, owner stri
 	id := newID()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cursors[id] = &viewCursor{state: state, signature: signature, ownerID: owner, expiresAt: s.now().Add(viewCursorTTL)}
+	now := s.now()
+	s.makeRoomForCursorLocked(now)
+	s.cursors[id] = &viewCursor{state: state, signature: signature, ownerID: owner, expiresAt: now.Add(viewCursorTTL)}
 	return id
 }
 

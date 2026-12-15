@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -829,5 +830,34 @@ func writeTestFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An elevated re-exec keeps the variables it needs (a custom path, a
+// scripted answer, credentials) but never puts a value on sudo's command
+// line, which any local user can read in /proc/<pid>/cmdline and sudo logs:
+// they are named with --preserve-env and their values travel in the
+// environment.
+func TestElevateKeepsValuesOffTheCommandLine(t *testing.T) {
+	environ := []string{
+		"AWS_SECRET_ACCESS_KEY=aws-secret-value", "AWS_SESSION_TOKEN=aws-session-value",
+		"EXPLORER_SESSION_SECRET=session-secret-value", "AUTH_CLIENT_SECRET=client-secret-value",
+		"SRC_DIR=/srv/explorer-src", "PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
+	}
+	argv := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
+	line := strings.Join(argv, " ")
+	for _, kv := range environ {
+		if _, value, _ := strings.Cut(kv, "="); strings.Contains(line, value) && value != "1" {
+			t.Errorf("sudo command line carries the value of %s: %q", kv, line)
+		}
+	}
+	want := []string{"sudo",
+		"--preserve-env=AWS_SECRET_ACCESS_KEY,AWS_SESSION_TOKEN,EXPLORER_SESSION_SECRET,AUTH_CLIENT_SECRET,SRC_DIR",
+		"--", "/usr/local/bin/explorer", "update", "--from-source"}
+	if !slices.Equal(argv, want) {
+		t.Fatalf("argv\n got %q\nwant %q", argv, want)
+	}
+	if got := sudoArgv("/x", "tls", nil, []string{"PATH=/usr/bin"}); !slices.Equal(got, []string{"sudo", "--", "/x", "tls"}) {
+		t.Fatalf("nothing to keep: %q", got)
 	}
 }

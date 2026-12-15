@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -204,7 +205,7 @@ func (e exitCodeError) Error() string { return fmt.Sprintf("exit status %d", e.c
 
 // passthroughPrefixes are the environment variables an elevated re-exec
 // keeps: sudo resets the environment, and a custom path or a scripted answer
-// must survive the hop.
+// must survive the hop (by name only; see sudoArgv).
 var passthroughPrefixes = []string{
 	"EXPLORER_", "AUTH_", "AWS_", "EMAIL_S3_", "ELCANO_",
 }
@@ -230,22 +231,37 @@ func elevate(verb string, args []string) (code int, done bool) {
 		fmt.Fprintf(os.Stderr, "error: `explorer %s` needs root; run it as root (sudo is not installed)\n", verb)
 		return 1, true
 	}
-	argv := []string{"sudo", "env"}
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		if passthroughNames[name] || hasAnyPrefix(name, passthroughPrefixes) {
-			argv = append(argv, kv)
-		}
-	}
-	argv = append(argv, self, verb)
-	argv = append(argv, args...)
-
+	argv := sudoArgv(self, verb, args, os.Environ())
 	if err := syscall.Exec(sudo, argv, os.Environ()); err != nil { //nolint:gosec // G204: fixed system commands with installer-built arguments.
 		fmt.Fprintln(os.Stderr, "error: sudo:", err)
 		return 1, true
 	}
 	return 0, true
 }
+
+// sudoArgv is the command line elevate execs. The variables to keep are
+// only named, with --preserve-env, and sudo carries their values over from
+// this process's environment: a value (an AWS secret key, the session
+// secret, the auth client secret) never appears on the command line, which
+// any local user can read in /proc/<pid>/cmdline and which sudo logs. A
+// name that could not be listed safely (one holding a comma) is not kept.
+func sudoArgv(self, verb string, args, environ []string) []string {
+	var keep []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if envNameRE.MatchString(name) && (passthroughNames[name] || hasAnyPrefix(name, passthroughPrefixes)) {
+			keep = append(keep, name)
+		}
+	}
+	argv := []string{"sudo"}
+	if len(keep) > 0 {
+		argv = append(argv, "--preserve-env="+strings.Join(keep, ","))
+	}
+	argv = append(argv, "--", self, verb)
+	return append(argv, args...)
+}
+
+var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func hasAnyPrefix(s string, prefixes []string) bool {
 	for _, p := range prefixes {

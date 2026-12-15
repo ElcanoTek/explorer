@@ -41,7 +41,12 @@ func (m memStore) Get(_ context.Context, key string, _ int64) ([]byte, error) {
 
 func newServer(t *testing.T) (*Server, string) {
 	t.Helper()
-	s, err := config.FromEnv(map[string]string{"EMAIL_S3_BUCKET": "b", "EXPLORER_PUBLIC_URL": "https://explorer.example"})
+	return newServerWith(t, map[string]string{"EMAIL_S3_BUCKET": "b", "EXPLORER_PUBLIC_URL": "https://explorer.example"})
+}
+
+func newServerWith(t *testing.T, env map[string]string) (*Server, string) {
+	t.Helper()
+	s, err := config.FromEnv(env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +70,10 @@ func rpc(t *testing.T, srv *Server, token, body string, headers map[string]strin
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	for k, v := range headers {
+		if k == "Host" {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
@@ -158,5 +167,39 @@ func TestTransportRules(t *testing.T) {
 	_, out := rpc(t, srv, raw, `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`, nil)
 	if out["error"].(map[string]any)["code"].(float64) != -32601 {
 		t.Fatalf("unknown method: %v", out)
+	}
+}
+
+// A browser Origin must be EXPLORER_PUBLIC_URL's host. The request's own
+// Host is not a reference: after DNS rebinding, a hostile page reaches
+// Explorer under its own name and sends that name as both Host and Origin.
+// Loopback origins pass only in development mode; with no public URL, no
+// browser origin passes.
+func TestOriginMustBeThePublicHost(t *testing.T) {
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	srv, raw := newServer(t)
+	for name, c := range map[string]struct {
+		headers map[string]string
+		want    int
+	}{
+		"rebound host": {map[string]string{"Origin": "http://rebind.example:8080", "Host": "rebind.example:8080"}, http.StatusForbidden},
+		"loopback":     {map[string]string{"Origin": "http://127.0.0.1:8080", "Host": "127.0.0.1:8080"}, http.StatusForbidden},
+		"public host":  {map[string]string{"Origin": "https://explorer.example", "Host": "127.0.0.1:8080"}, http.StatusOK},
+		"no origin":    {map[string]string{"Host": "rebind.example:8080"}, http.StatusOK},
+	} {
+		if rec, _ := rpc(t, srv, raw, ping, c.headers); rec.Code != c.want {
+			t.Errorf("%s: %d, want %d", name, rec.Code, c.want)
+		}
+	}
+
+	dev, devRaw := newServerWith(t, map[string]string{"EMAIL_S3_BUCKET": "b", "EXPLORER_DEV_MODE": "1"})
+	for origin, want := range map[string]int{
+		"http://localhost:8080": http.StatusOK, "http://127.0.0.1:9000": http.StatusOK, "http://[::1]:8080": http.StatusOK,
+		"http://rebind.example:8080": http.StatusForbidden,
+	} {
+		host := strings.TrimPrefix(origin, "http://")
+		if rec, _ := rpc(t, dev, devRaw, ping, map[string]string{"Origin": origin, "Host": host}); rec.Code != want {
+			t.Errorf("dev mode, %s: %d, want %d", origin, rec.Code, want)
+		}
 	}
 }

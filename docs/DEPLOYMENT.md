@@ -425,6 +425,7 @@ What happens at each limit:
 |---|---|
 | Concurrent searches (per person, per token or global) | `429 Too Many Requests` with `Retry-After: 5`. The inbox page says which limit; the API answers `code: busy`, `retryable: true`. No job, goroutine or S3 call is created. A slot is held until the scan has really stopped, so a cancelled or timed-out search frees it as soon as its in-flight S3 calls end. |
 | The same search started twice by one browser | One job: the second request is sent to the search already running. |
+| Retained search jobs and view cursors | At most 256 jobs and 2,048 pagination cursors are kept in memory across the service. Past that, adding one drops the oldest finished job (never a running one) or the oldest cursor; whoever reloads it sees "This search session expired" or starts again from the first page. |
 | Message over `EMAIL_MAX_MESSAGE_BYTES` | `413` (API: `code: too_large`), decided from the size S3 reports before any of the body is read. A body search skips such a message. |
 | Attachment over `EMAIL_MAX_ATTACHMENT_BYTES` | `413` (API: `code: too_large`). |
 | Query string over 16 KiB (`/` and `/outbox`) | `414 URI Too Long`. |
@@ -577,8 +578,11 @@ the option by hand and run `explorer tls reload`:
 }
 ```
 
-The rendered site block reverse-proxies to `127.0.0.1:8080` and sets HSTS,
-`X-Content-Type-Options`, `X-Frame-Options: DENY` and `Referrer-Policy`. Its
+The rendered site block reverse-proxies to `127.0.0.1:8080` and sets HSTS.
+`X-Content-Type-Options`, `X-Frame-Options: DENY` and `Referrer-Policy` are
+Explorer's own; Caddy adds them only to a response that lacks them, so it
+never doubles them or weakens a stricter one (the sign-in callback's
+`Referrer-Policy: no-referrer`). Its
 access log is redacted: no query strings, cookies or tokens
 ([Logs, audit and retention](#logs-audit-and-retention)).
 Certificates renew automatically about 30 days before expiry — no cron.
@@ -628,7 +632,13 @@ and never a cookie, token, message body or attachment.
 | API token database | `EXPLORER_API_TOKEN_DB` | label, token prefix, token **hash**, scopes, created, last used, revoked | raw tokens, requests |
 
 Search jobs and view cursors live in memory only and are dropped after 15
-idle minutes or a restart. Attachments are never written to disk.
+idle minutes, a restart, or when the store is full (256 jobs, 2,048
+cursors; [Resource limits](#resource-limits)). Attachments are never
+written to disk.
+
+A form POST refused by the same-origin or CSRF check (starting or
+cancelling a search, signing out) is logged as `request refused` with
+`check=csrf` and the route name; nothing from the request is logged.
 
 Revocation is not deletion: a revoked token and a disabled access entry
 keep their rows (see [Retention](#retention)).
@@ -1048,7 +1058,8 @@ Wide ranges mean many LISTs plus one ranged GET per candidate object.
 ### "This search session expired"
 
 Search jobs and pagination cursors are held in memory, keyed to a
-`search_owner_id` in the signed session cookie, and expire after 15 minutes.
+`search_owner_id` in the signed session cookie, and expire after 15 minutes
+(sooner when the service holds 256 jobs or 2,048 cursors).
 A restart, or changing `EXPLORER_SESSION_SECRET`, invalidates them. Run the
 search again. These caches are per process — do not run several Explorer
 processes behind one load balancer, or a poll can land on a process that has

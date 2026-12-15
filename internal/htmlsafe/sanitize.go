@@ -99,10 +99,37 @@ func imageSourceAllowed(value string) bool {
 	return strings.HasPrefix(compactURL(value), localImagePrefix)
 }
 
-func attrAllowed(tag, name, value string) bool {
-	if name == "class" {
-		return true
+// keptClass is the one class a sender's markup keeps. The body is shown
+// inside Explorer's own page, where any other class could pick up
+// Explorer's or Flag's styles (a fixed full-screen .modal, a .btn that
+// passes for Explorer's own button). gmail_quote is what email.js collapses
+// quoted replies by, and nothing in Explorer styles it.
+const keptClass = "gmail_quote"
+
+// attrValue returns the value an allowed attribute is written with, and
+// false when the attribute is dropped.
+func attrValue(tag, name, value string) (string, bool) {
+	switch {
+	case name == "class":
+		if slices.Contains(strings.Fields(value), keptClass) {
+			return keptClass, true
+		}
+		return "", false
+	case tag == "a" && name == "rel":
+		// "opener" asks the browser to hand a new window window.opener;
+		// it is never kept, whatever else rel says.
+		var kept []string
+		for _, token := range strings.Fields(value) {
+			if !strings.EqualFold(token, "opener") {
+				kept = append(kept, token)
+			}
+		}
+		return strings.Join(kept, " "), len(kept) > 0
 	}
+	return value, attrAllowed(tag, name, value)
+}
+
+func attrAllowed(tag, name, value string) bool {
 	if !allowedAttrs[tag][name] {
 		return false
 	}
@@ -190,13 +217,17 @@ func writeNode(b *strings.Builder, n *html.Node) {
 			attrs = anchorAttrs(attrs)
 		}
 		for _, a := range attrs {
-			if a.Namespace != "" || !attrAllowed(n.Data, a.Key, a.Val) {
+			if a.Namespace != "" {
+				continue
+			}
+			val, ok := attrValue(n.Data, a.Key, a.Val)
+			if !ok {
 				continue
 			}
 			b.WriteByte(' ')
 			b.WriteString(a.Key)
 			b.WriteString(`="`)
-			b.WriteString(escapeAttr(a.Val))
+			b.WriteString(escapeAttr(val))
 			b.WriteByte('"')
 		}
 		b.WriteByte('>')

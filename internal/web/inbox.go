@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -61,6 +62,9 @@ type inboxPage struct {
 	PendingSeconds   int
 	CompletedSeconds int
 	CancelParams     []kv
+	// ReadyToRun: a search link (a GET) that has not been run. Only the
+	// form's POST starts a search, so the link shows the form filled in.
+	ReadyToRun bool
 }
 
 // queryPairs is the query string in its original order, which redirects
@@ -238,17 +242,21 @@ func today(now time.Time) day {
 	return time.Date(l.Year(), l.Month(), l.Day(), 0, 0, 0, 0, time.UTC)
 }
 
+// handleInbox serves the inbox. A GET only shows things: the form, a day's
+// listing, or a background search's progress and results. Starting and
+// cancelling a background search is the search form's POST, which must
+// come from Explorer's own page (formPostAllowed) and answers with a
+// redirect to the job's GET page, so polling and reloading stay GETs.
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		// GET patterns also match HEAD; a HEAD must not start an S3 search.
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	raw, ok := inboxParams(w, r)
+	if !ok {
 		return
 	}
-	if queryTooLong(w, r, "inbox") {
+	q, _ := url.ParseQuery(raw) // as r.URL.Query(): malformed pairs are dropped
+	post := r.Method == http.MethodPost
+	if post && !s.formPostAllowed(w, r, "inbox", q.Get("csrf_token")) {
 		return
 	}
-	q := r.URL.Query()
 	owner := s.ownerID(r)
 	s.jobs.prune()
 
@@ -271,9 +279,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		Searched:          q.Get("run_search") == "1",
 		OutboxEnabled:     s.outbox != nil,
 	}
-	if p, ok := s.auth.(*centralProvider); ok {
-		page.CSRFToken = p.csrfToken(r)
-	}
+	page.CSRFToken = s.csrfToken(r)
 
 	hasSearchParams := false
 	for _, k := range []string{"search_subject", "search_sender", "search_body", "match_all", "keywords", "mode", "search_mode"} {
@@ -346,14 +352,58 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 			"Sender": page.Sender, "Recipient": page.Recipient, "Subject": page.Subject}, page.Keywords)
 	}
 
+	if post {
+		s.postSearch(w, r, page, ranges, owner, q, queryPairs(raw))
+		return
+	}
 	if page.Searched && page.Error == "" {
 		if mode == "view" {
-			s.viewPage(r, page, ranges, owner)
-		} else if s.searchPage(w, r, page, ranges, owner) {
-			return
+			s.viewPage(r.Context(), q, page, ranges, owner)
+		} else {
+			s.searchPage(page, owner, q)
 		}
 	}
 	s.render(w, r, http.StatusOK, "inbox", page)
+}
+
+// inboxParams returns the inbox request's parameters, URL-encoded: a GET's
+// query string or a POST's form body. It answers the request itself (405,
+// 413, 414, 415) and returns false when there is nothing to serve.
+func inboxParams(w http.ResponseWriter, r *http.Request) (string, bool) {
+	switch r.Method {
+	case http.MethodGet:
+		if queryTooLong(w, r, "inbox") {
+			return "", false
+		}
+		return r.URL.RawQuery, true
+	case http.MethodPost:
+		return readSearchForm(w, r)
+	default:
+		// GET patterns also match HEAD; a HEAD must not start an S3 search.
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return "", false
+	}
+}
+
+// readSearchForm reads a search form POST body (URL-encoded, as a browser
+// sends a form), bounded like a GET's query string.
+func readSearchForm(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); strings.TrimSpace(strings.ToLower(ct)) != "application/x-www-form-urlencoded" {
+		http.Error(w, "Unsupported Media Type", http.StatusUnsupportedMediaType)
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSearchQueryBytes+1))
+	if err != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return "", false
+	}
+	if len(body) > maxSearchQueryBytes {
+		slog.Warn("request refused", "limit", "form_bytes", "route", "inbox", "max", maxSearchQueryBytes)
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		return "", false
+	}
+	return string(body), true
 }
 
 func firstNonEmpty(values ...string) string {
@@ -368,8 +418,7 @@ func firstNonEmpty(values ...string) string {
 // viewPage lists one day with cursor pagination. Cursors are opaque ids for
 // server-held S3 continuation state; the page keeps a stack of them so
 // "Previous page" can step back.
-func (s *Server) viewPage(r *http.Request, page *inboxPage, ranges []dayRange, owner string) {
-	q := r.URL.Query()
+func (s *Server) viewPage(ctx context.Context, q url.Values, page *inboxPage, ranges []dayRange, owner string) {
 	cursor := q.Get("cursor")
 	signature := viewSignature(page.DateWindows, page.MaxResults)
 	var stack []string
@@ -383,7 +432,7 @@ func (s *Server) viewPage(r *http.Request, page *inboxPage, ranges []dayRange, o
 		page.CursorExpired = true
 		stack = nil
 	}
-	rows, next, scanned, err := s.inbox.ViewPage(r.Context(), toArchiveRanges(ranges), page.MaxResults, state)
+	rows, next, scanned, err := s.inbox.ViewPage(ctx, toArchiveRanges(ranges), page.MaxResults, state)
 	if err != nil {
 		page.Error = userError(err)
 		return
@@ -412,44 +461,53 @@ func (s *Server) viewPage(r *http.Request, page *inboxPage, ranges []dayRange, o
 	}
 }
 
-// searchPage runs, polls or cancels a background search. It returns true
-// when it already answered: with a redirect, or with a 429 page when the
-// search was refused by the concurrency limit.
-func (s *Server) searchPage(w http.ResponseWriter, r *http.Request, page *inboxPage, ranges []dayRange, owner string) bool {
-	q := r.URL.Query()
+// postSearch handles the search form's POST (already checked by
+// formPostAllowed): it starts the search, or joins the same one already
+// running for this browser, or cancels it when the form says
+// cancel_search=1, then redirects to the job's GET page. A form that
+// cannot run (view mode, invalid input) redirects to the GET page that
+// shows why. pairs is the form in its original order; the CSRF token never
+// goes into a URL.
+func (s *Server) postSearch(w http.ResponseWriter, r *http.Request, page *inboxPage, ranges []dayRange, owner string,
+	q url.Values, pairs []kv,
+) {
+	pairs = withoutKey(withoutKey(pairs, "csrf_token"), "cancel_search")
+	if page.Searched && page.Error == "" && page.Mode != "view" {
+		signature := searchSignature(page.Mode, page.DateWindows, page.MaxResults, page.Sender, page.Recipient,
+			page.Subject, page.Keywords, page.MatchAll, page.SearchSubject, page.SearchSender, page.SearchBody)
+		if q.Get("cancel_search") == "1" {
+			// An unknown or expired job needs nothing: its GET page says so.
+			if jobID := q.Get("search_job"); s.jobs.load(jobID, signature, owner) != nil {
+				s.jobs.requestCancel(jobID)
+			}
+		} else {
+			id, err := s.startSearch(page, ranges, signature, owner, searchCaller(r, owner))
+			if err != nil {
+				page.Error = s.busyMessage(err)
+				w.Header().Set("Retry-After", searchRetryAfter)
+				s.render(w, r, http.StatusTooManyRequests, "inbox", page)
+				return
+			}
+			pairs = append(withoutKey(pairs, "search_job"), kv{"search_job", id})
+		}
+	}
+	http.Redirect(w, r, "/?"+encodePairs(pairs), http.StatusSeeOther)
+}
+
+// searchPage shows a background search's progress or results (a GET). A
+// search link without a job has not been run: the form shows it ready.
+func (s *Server) searchPage(page *inboxPage, owner string, q url.Values) {
 	jobID := q.Get("search_job")
+	if jobID == "" {
+		page.Searched, page.ReadyToRun = false, true
+		return
+	}
 	signature := searchSignature(page.Mode, page.DateWindows, page.MaxResults, page.Sender, page.Recipient,
 		page.Subject, page.Keywords, page.MatchAll, page.SearchSubject, page.SearchSender, page.SearchBody)
 	job := s.jobs.load(jobID, signature, owner)
-
-	if q.Get("cancel_search") == "1" {
-		switch {
-		case jobID == "":
-			page.Error = "No active search to cancel."
-		case job == nil:
-			page.Error = "This search session expired. Run the search again."
-		default:
-			s.jobs.requestCancel(jobID)
-			http.Redirect(w, r, "/?"+encodePairs(withoutKey(queryPairs(r.URL.RawQuery), "cancel_search")), http.StatusSeeOther)
-			return true
-		}
-		return false
-	}
-	if jobID != "" && job == nil {
-		page.Error = "This search session expired. Run the search again."
-		return false
-	}
 	if job == nil {
-		id, err := s.startSearch(page, ranges, signature, owner, searchCaller(r, owner))
-		if err != nil {
-			page.Error = s.busyMessage(err)
-			w.Header().Set("Retry-After", searchRetryAfter)
-			s.render(w, r, http.StatusTooManyRequests, "inbox", page)
-			return true
-		}
-		pairs := append(withoutKey(queryPairs(r.URL.RawQuery), "search_job"), kv{"search_job", id})
-		http.Redirect(w, r, "/?"+encodePairs(pairs), http.StatusSeeOther)
-		return true
+		page.Error = "This search session expired. Run the search again."
+		return
 	}
 
 	now := s.now()
@@ -490,7 +548,6 @@ func (s *Server) searchPage(w http.ResponseWriter, r *http.Request, page *inboxP
 		}
 		page.CancelParams = cancel
 	}
-	return false
 }
 
 func (s *Server) startSearch(page *inboxPage, ranges []dayRange, signature, owner, caller string) (string, error) {
