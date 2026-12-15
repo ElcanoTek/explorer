@@ -325,6 +325,24 @@ func TestOutOfScopeKeysAre404(t *testing.T) {
 	}
 }
 
+// The link archive sits under the inbox prefix (emails/attachments/), and
+// the archiver's payloads are not mail: the s3_key parameter must refuse
+// them as the API does, even when the object exists and parses as mail.
+func TestLinkArchiveKeysAre404(t *testing.T) {
+	e := elcanoEnv(t)
+	_, at := todayKey("x")
+	key := "emails/attachments/by-url/abc/report.eml"
+	e.store.put(key, "From: a@vendor.example\r\nSubject: cached\r\n\r\nbody", at)
+	for _, path := range []string{
+		"/email?s3_key=" + url.QueryEscape(key),
+		"/attachment?s3_key=" + url.QueryEscape(key) + "&filename=report.csv",
+	} {
+		if resp := e.get(path); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status %d", path, resp.StatusCode)
+		}
+	}
+}
+
 func TestEmailDetailRendersSanitizedBody(t *testing.T) {
 	e := elcanoEnv(t)
 	key, at := todayKey("html")

@@ -258,6 +258,20 @@ func searchAll(t *testing.T, in *Inbox, ranges []DateRange) []string {
 	return keys
 }
 
+// With no day partitions the UI lists the whole inbox prefix, which holds the
+// link archive: its objects are not mail and are never rows (the s3_key
+// boundary refuses them, so a row would only lead to a 404).
+func TestUISearchesSkipTheLinkArchive(t *testing.T) {
+	in := New(newFake(map[string][]byte{
+		"emails/a":                                       fixture(t, "hello.eml"),
+		"emails/attachments/by-url/x/hello.eml":          fixture(t, "hello.eml"),
+		"emails/attachments/manifests/2026/06/01/a.json": fixture(t, "hello.eml"),
+	}), agentSettings(t, map[string]string{"EMAIL_S3_DATE_PREFIX_FORMAT": ""}))
+	if got := searchAll(t, in, oneDay); !reflect.DeepEqual(got, []string{"emails/a"}) {
+		t.Fatalf("rows %v", got)
+	}
+}
+
 // A migration, a restore or a late copy rewrites LastModified and never the
 // key: mail filed under a day partition is that day's mail.
 func TestMigratedObjectsBelongToTheirPartitionDay(t *testing.T) {

@@ -26,7 +26,13 @@ import (
 // unauthenticated_sender_skipped warning) across the move.
 
 var (
-	authMethodRE = regexp.MustCompile(`(?is)^(dmarc|dkim|spf)\s*=\s*([a-z]+)\b(.*)$`)
+	// authMethodRE is an RFC 8601 resinfo: "method = result" and its
+	// properties. Any method, not only the three a verdict is read from, so
+	// that arc, bimi, compauth, iprev or x- results start entries of their own.
+	authMethodRE = regexp.MustCompile(`(?is)^([a-z0-9][a-z0-9-]*)\s*=\s*([a-z0-9]+)\b(.*)$`)
+	// sesSPFPropRE is an spf property SES writes as an item of its own
+	// ("spf=pass (...) client-ip=192.0.2.1; envelope-from=a@b; helo=c").
+	sesSPFPropRE = regexp.MustCompile(`(?i)^(client-ip|envelope-from|helo)\s*=`)
 	authPropRE   = regexp.MustCompile(`(?i)\b(header\.from|header\.d|header\.i|smtp\.mailfrom|smtp\.from|envelope-from)\s*=\s*((?:"(?:[^"\\]|\\.)*"|[^\s;"])+)`)
 	ldhLabelRE   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	tldRE        = regexp.MustCompile(`^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$`)
@@ -104,25 +110,37 @@ func idnaDomain(domain string) string {
 	return strings.ToLower(domain)
 }
 
-// parseMailbox is the address part of a From-style value, leniently (Python's
-// email.utils.parseaddr): "Name <a@b>" and "a@b" both give a@b.
+// parseMailbox is the one mailbox of a From-style value: "Name <a@b>" and
+// "a@b" both give a@b. It is lenient where a decoded display name breaks the
+// RFC 5322 grammar ("Smith, John <a@b>"), but never guesses: a value naming
+// more than one mailbox, or whose address could be read two ways (two
+// angle-addrs, text after the angle-addr, no or several "@"), gives "". The
+// sender match and the authentication check both read the From domain from
+// here, so they always agree on which mailbox it is.
 func parseMailbox(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""
 	}
-	if addr, err := mail.ParseAddress(value); err == nil {
-		return addr.Address
-	}
-	if i := strings.LastIndex(value, "<"); i >= 0 {
-		if j := strings.Index(value[i:], ">"); j > 0 {
-			return strings.TrimSpace(value[i+1 : i+j])
+	if list, err := mail.ParseAddressList(value); err == nil {
+		if len(list) != 1 {
+			return ""
 		}
+		return list[0].Address
 	}
-	if !strings.ContainsFunc(value, unicode.IsSpace) {
-		return value
+	addr := value
+	if i := strings.IndexByte(value, '<'); i >= 0 {
+		if strings.Count(value, "<") != 1 || strings.Count(value, ">") != 1 || !strings.HasSuffix(value, ">") {
+			return ""
+		}
+		addr = strings.TrimSpace(value[i+1 : len(value)-1])
 	}
-	return ""
+	if strings.Count(addr, "@") != 1 || strings.ContainsFunc(addr, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(",;<>\"", r)
+	}) {
+		return ""
+	}
+	return addr
 }
 
 func canonicalMailbox(mailbox string) string {
@@ -160,31 +178,53 @@ func propDomains(text string) []string {
 }
 
 // parseAuthResults reads [(method, result, [property domains])] from one
-// Authentication-Results value. SES writes a method's properties as further
-// ;-separated items, so an item that does not start a method belongs to the
-// one before it.
+// Authentication-Results value. Every item starts an entry of its own, except
+// the spf properties SES writes as further items (client-ip, envelope-from,
+// helo), which belong to the spf entry right before them. An item that is not
+// a method result still starts an entry, with no method: its properties must
+// never land on the verdict before it (the domain named by "arc=fail
+// header.d=vendor.example" is not one spf passed for).
 func parseAuthResults(text string) []authResult {
 	var found []authResult
-	items := splitResinfo(text)
-	for _, item := range items[1:] {
+	for _, item := range splitResinfo(text)[1:] {
 		item = strings.TrimSpace(item)
-		if m := authMethodRE.FindStringSubmatch(item); m != nil {
-			found = append(found, authResult{strings.ToLower(m[1]), strings.ToLower(m[2]), propDomains(m[3])})
-		} else if len(found) > 0 {
-			found[len(found)-1].domains = append(found[len(found)-1].domains, propDomains(item)...)
+		switch {
+		case item == "":
+		case sesSPFPropRE.MatchString(item):
+			if n := len(found); n > 0 && found[n-1].method == "spf" {
+				found[n-1].domains = append(found[n-1].domains, propDomains(item)...)
+			}
+		default:
+			var r authResult
+			if m := authMethodRE.FindStringSubmatch(item); m != nil {
+				r = authResult{strings.ToLower(m[1]), strings.ToLower(m[2]), propDomains(m[3])}
+			}
+			found = append(found, r)
 		}
 	}
 	return found
 }
 
 // AuthenticatedSenderDomain is the From domain when the receiver
-// authenticated it, else "". Only the topmost Authentication-Results whose
-// authserv-id is authservID counts. Accepted: dmarc=pass for the From domain
-// (relaxed alignment, decided by the receiver with the real public-suffix
-// list), or, only when DMARC is absent or dmarc=none, dkim=pass / spf=pass
-// for exactly the From domain. Any other DMARC result is final.
-func AuthenticatedSenderDomain(authResults []string, fromHeader, authservID string) string {
-	fromDomain := addressDomain(fromHeader)
+// authenticated it, else "". fromHeaders are the message's From header
+// values (decoded): exactly one, naming exactly one mailbox (parseMailbox),
+// or nothing is authenticated, since the receiver may have judged another
+// mailbox than the one Explorer would read. Only the topmost
+// Authentication-Results whose authserv-id is authservID counts. Accepted:
+// dmarc=pass naming the From domain (relaxed alignment, decided by the
+// receiver with the real public-suffix list), or, only when DMARC is absent
+// or dmarc=none, dkim=pass / spf=pass for exactly the From domain. Any other
+// DMARC result is final.
+func AuthenticatedSenderDomain(authResults, fromHeaders []string, authservID string) string {
+	if len(fromHeaders) != 1 {
+		return ""
+	}
+	mailbox := parseMailbox(fromHeaders[0])
+	at := strings.LastIndex(mailbox, "@")
+	if at < 0 {
+		return ""
+	}
+	fromDomain := idnaDomain(mailbox[at+1:])
 	if fromDomain == "" {
 		return ""
 	}
@@ -196,7 +236,7 @@ func AuthenticatedSenderDomain(authResults []string, fromHeader, authservID stri
 		}
 		results := parseAuthResults(text)
 		for _, r := range results {
-			if r.method == "dmarc" && r.result == "pass" && (len(r.domains) == 0 || contains(r.domains, fromDomain)) {
+			if r.method == "dmarc" && r.result == "pass" && contains(r.domains, fromDomain) {
 				return fromDomain
 			}
 		}

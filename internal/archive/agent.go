@@ -119,20 +119,21 @@ func (in *Inbox) readAgentHeaders(ctx context.Context, key string) (agentHeaders
 }
 
 func (in *Inbox) headersOf(h mailmsg.Header) agentHeaders {
-	from := mailmsg.DecodeHeader(h.Get("From"))
-	var results []string
+	var results, froms []string
 	for _, f := range h {
-		if strings.EqualFold(f.Name, "Authentication-Results") {
+		switch {
+		case strings.EqualFold(f.Name, "Authentication-Results"):
 			results = append(results, f.Value)
+		case strings.EqualFold(f.Name, "From"):
+			froms = append(froms, mailmsg.DecodeHeader(f.Value))
 		}
 	}
-	domain := AuthenticatedSenderDomain(results, from, in.s.AuthservID)
 	return agentHeaders{
 		subject:       mailmsg.DecodeHeader(h.Get("Subject")),
-		from:          from,
+		from:          mailmsg.DecodeHeader(h.Get("From")),
 		to:            mailmsg.DecodeHeader(h.Get("To")),
 		date:          h.Get("Date"),
-		authenticated: domain != "" && domain == addressDomain(from),
+		authenticated: AuthenticatedSenderDomain(results, froms, in.s.AuthservID) != "",
 	}
 }
 
@@ -362,7 +363,7 @@ func (in *Inbox) eachBatch(ctx context.Context, from, to time.Time, stats *Agent
 				if dedupe {
 					seen[obj.Key] = true
 				}
-				if in.s.ArchivePrefix != "" && strings.HasPrefix(obj.Key, in.s.ArchivePrefix) {
+				if !in.s.AllowedEmailKey(obj.Key) { // the link archive under the prefix
 					continue
 				}
 				if c := (candidate{obj, sp}); inWindow(c, from, to) {
