@@ -89,6 +89,39 @@ func TestEmptyDateFormatLeavesOnlyThePrefix(t *testing.T) {
 	}
 }
 
+// A prefix is a directory: without its trailing / the boundary "clientA"
+// would also admit a neighbour's "clientA_other/" in a shared bucket, and the
+// archive exclusion "emails/attachments" would hide "emails/attachments-old/".
+func TestPrefixesMatchWholePathSegments(t *testing.T) {
+	s, err := FromEnv(map[string]string{
+		"EMAIL_S3_BUCKET": "b", "EMAIL_S3_PREFIX": "clientA", "EMAIL_S3_DATE_PREFIX_FORMAT": "",
+		"EMAIL_S3_ARCHIVE_PREFIX": "clientA/attachments",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Prefix != "clientA/" || s.ArchivePrefix != "clientA/attachments/" {
+		t.Fatalf("not normalised: %q %q", s.Prefix, s.ArchivePrefix)
+	}
+	for key, want := range map[string]bool{
+		"clientA/msg1":                 true,
+		"clientA_other/msg1":           false,
+		"clientA/attachments/x/r.csv":  false,
+		"clientA/attachments-old/msg1": true,
+		"outbox/2026/06/01/a.eml":      true,
+	} {
+		if got := s.AllowedEmailKey(key); got != want {
+			t.Errorf("AllowedEmailKey(%q) = %v, want %v", key, got, want)
+		}
+	}
+	// Empty stays empty (the archive off; the whole bucket, which Validate
+	// refuses without EMAIL_S3_ALLOW_WHOLE_BUCKET=1).
+	s, err = FromEnv(map[string]string{"EMAIL_S3_BUCKET": "b", "EMAIL_S3_ARCHIVE_PREFIX": ""})
+	if err != nil || s.ArchivePrefix != "" || s.Prefix != "emails/" {
+		t.Fatalf("empty archive prefix: %q %q %v", s.ArchivePrefix, s.Prefix, err)
+	}
+}
+
 func TestOutboxPrefix(t *testing.T) {
 	base := map[string]string{"EMAIL_S3_BUCKET": "b"}
 	with := func(v string) map[string]string {

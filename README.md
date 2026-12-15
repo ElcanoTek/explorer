@@ -161,7 +161,7 @@ Neither dotenv file is committed. `.env.example` is the annotated template:
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding the SES-written MIME objects. Startup refuses an empty or example value. |
-| `EMAIL_S3_PREFIX` | no | `emails/` | Key prefix for the archive. Doubles as a hard boundary: keys outside it are refused. Startup refuses an empty one unless `EMAIL_S3_ALLOW_WHOLE_BUCKET=1`. |
+| `EMAIL_S3_PREFIX` | no | `emails/` | Key prefix for the archive. Doubles as a hard boundary: keys outside it are refused. A missing trailing `/` is added (`clientA` means `clientA/`, never `clientA_other/`). Startup refuses an empty one unless `EMAIL_S3_ALLOW_WHOLE_BUCKET=1`. |
 | `EMAIL_S3_ALLOW_WHOLE_BUCKET` | no | `0` | Says the archive really is the whole bucket, so an empty prefix is intended. |
 | `EXPLORER_DEV_MODE` | no | `0` | **Development only.** Relaxes the startup checks a deployment must pass. Never set on a host that serves real mail; `explorer doctor` fails while it is on. |
 | `EMAIL_S3_DATE_PREFIX_FORMAT` | no | `emails/%Y/%m/%d/` | `strftime` pattern for one day's partition. Empty string disables per-day scanning. |
@@ -177,7 +177,7 @@ Neither dotenv file is committed. `.env.example` is the annotated template:
 | `EMAIL_MAX_ATTACHMENT_BYTES` | no | `104857600` | Largest attachment Explorer serves; larger ones get `413`. |
 | `EMAIL_SENDER_AUTH` | no | `required` | API/MCP searches only: return only mail whose sender the receiver authenticated (`off`: forgeable header match). See [docs/API.md](docs/API.md). |
 | `EMAIL_AUTHSERV_ID` | no | `amazonses.com` | The receiver's authserv-id in `Authentication-Results`. |
-| `EMAIL_S3_ARCHIVE_PREFIX` | no | `emails/attachments/` | The link-archive lambda's prefix; never returned as mail by the API. |
+| `EMAIL_S3_ARCHIVE_PREFIX` | no | `emails/attachments/` | The link-archive lambda's prefix; never listed or opened as mail, by the web UI or the API. A missing trailing `/` is added. |
 | `EXPLORER_API_TOKEN_DB` | no | `/var/lib/explorer/api_tokens.db` | API token database (`explorer token`). |
 | `EXPLORER_API_MAX_SECONDS` | no | `240` | Bound on one API/MCP call. |
 | `AWS_REGION` | no | `us-east-2` | Region of the archive bucket. |
@@ -353,8 +353,8 @@ explorer update    # verify + install the latest signed release + restart (rolle
 - **Least-privilege AWS credentials.** Use the read-only policy above, on one
   prefix. An instance role beats a long-lived key.
 - **Prefix confinement.** `isAllowedS3Key` (`internal/web`) rejects keys
-  outside `EMAIL_S3_PREFIX`, keys with control characters, and absurdly long
-  keys — so the `s3_key` query parameter cannot be walked around the bucket.
+  outside `EMAIL_S3_PREFIX`, keys under `EMAIL_S3_ARCHIVE_PREFIX`, keys with
+  control characters, and absurdly long keys — so the `s3_key` query parameter cannot be walked around the bucket.
 - **Sanitized bodies.** HTML mail is cleaned before rendering, and Explorer
   sets `X-Content-Type-Options`, `X-Frame-Options: DENY` and a
   `strict-origin-when-cross-origin` referrer policy.

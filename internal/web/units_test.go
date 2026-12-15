@@ -88,9 +88,12 @@ func TestCountDaysCovered(t *testing.T) {
 }
 
 func TestS3KeyScoping(t *testing.T) {
-	s := &Server{settings: config.Settings{Prefix: "emails/", DatePrefixFormat: "emails/%Y/%m/%d/", OutboxPrefix: "outbox/"}}
+	s := &Server{settings: config.Settings{Prefix: "emails/", DatePrefixFormat: "emails/%Y/%m/%d/", OutboxPrefix: "outbox/",
+		ArchivePrefix: "emails/attachments/"}}
 	for key, want := range map[string]bool{
 		"emails/2026/06/01/abc123":            true,
+		"emails/attachments/by-url/x/r.csv":   false,
+		"emails/attachments-old/abc123":       true,
 		"outbox/2026/06/01/abc123.eml":        true,
 		"outbox/2026/06/01/abc123.json":       false,
 		"outbox/2026/06/01/abc123":            false,

@@ -114,11 +114,16 @@ A `From` header is text anyone can write. With `EMAIL_SENDER_AUTH=required`
 server authenticated. Explorer reads the topmost `Authentication-Results`
 header carrying `EMAIL_AUTHSERV_ID` (default `amazonses.com`) and accepts:
 
-- `dmarc=pass` for the From domain; or
+- `dmarc=pass` naming the From domain; or
 - only when DMARC is absent or `dmarc=none`, `spf=pass` / `dkim=pass` for
   exactly that domain.
 
-Any other DMARC result is final.
+Any other DMARC result is final. Each method result in the header (`arc`,
+`bimi`, `compauth`, `iprev`, `x-...` included) keeps its own properties, so a
+domain another method names never counts as one SPF or DKIM passed for. The
+message must have exactly one `From` header naming exactly one mailbox;
+anything else (two `From` headers, a list of addresses, two `<...>` parts) is
+never authenticated.
 
 `sender_contains` items are a domain (`vendor.example`, which also matches its
 subdomains) or a full mailbox (`reports@vendor.example`). They are matched

@@ -171,7 +171,7 @@ func FromEnv(env map[string]string) (Settings, error) {
 		AWSRegion:          get("AWS_REGION", "us-east-2"),
 
 		Bucket:              get("EMAIL_S3_BUCKET", ""),
-		Prefix:              get("EMAIL_S3_PREFIX", "emails/"),
+		Prefix:              dirPrefix(get("EMAIL_S3_PREFIX", "emails/")),
 		DatePrefixFormat:    get("EMAIL_S3_DATE_PREFIX_FORMAT", "emails/%Y/%m/%d/"),
 		MaxDatePrefixDays:   num("EMAIL_S3_MAX_DATE_PREFIX_DAYS", "62"),
 		MaxBodySearchDays:   num("EMAIL_S3_MAX_BODY_SEARCH_DAYS", "14"),
@@ -187,7 +187,7 @@ func FromEnv(env map[string]string) (Settings, error) {
 
 		SenderAuth:    strings.ToLower(strings.TrimSpace(get("EMAIL_SENDER_AUTH", "required"))),
 		AuthservID:    strings.ToLower(strings.TrimSpace(get("EMAIL_AUTHSERV_ID", "amazonses.com"))),
-		ArchivePrefix: get("EMAIL_S3_ARCHIVE_PREFIX", "emails/attachments/"),
+		ArchivePrefix: dirPrefix(get("EMAIL_S3_ARCHIVE_PREFIX", "emails/attachments/")),
 		OutboxPrefix:  strings.TrimSpace(get("EMAIL_S3_OUTBOX_PREFIX", "outbox/")),
 		APIMaxSeconds: num("EXPLORER_API_MAX_SECONDS", "240"),
 		APITokenDB:    get("EXPLORER_API_TOKEN_DB", "/var/lib/explorer/api_tokens.db"),
@@ -314,10 +314,25 @@ func (s Settings) SigningKeys() []string {
 	return append(keys, s.AuthSigningPreviousPubkeys...)
 }
 
-// AllowedEmailKey reports whether key may be opened as a message: under an
-// inbox root (AllowedKeyRoots) or a sent .eml under the Outbox. The caller
-// still keeps the link cache out.
+// dirPrefix is a non-empty key prefix as a directory: "clientA" becomes
+// "clientA/", so the boundary never admits a sibling such as
+// "clientA_other/" in a shared bucket. Empty stays empty.
+func dirPrefix(p string) string {
+	if p != "" && !strings.HasSuffix(p, "/") {
+		return p + "/"
+	}
+	return p
+}
+
+// AllowedEmailKey reports whether key may be opened or listed as a message:
+// under an inbox root (AllowedKeyRoots) but not in the link archive
+// (ArchivePrefix, which sits under the inbox prefix and holds no mail), or a
+// sent .eml under the Outbox. Every s3_key boundary (web, API) and every
+// inbox listing asks this one question.
 func (s Settings) AllowedEmailKey(key string) bool {
+	if s.ArchivePrefix != "" && strings.HasPrefix(key, s.ArchivePrefix) {
+		return false
+	}
 	if s.OutboxPrefix != "" && strings.HasPrefix(key, s.OutboxPrefix) {
 		return strings.HasSuffix(key, ".eml")
 	}

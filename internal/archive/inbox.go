@@ -164,7 +164,7 @@ func (in *Inbox) listObjects(ctx context.Context, ranges []DateRange) ([]candida
 				return nil, 0, err
 			}
 			for _, obj := range page.Objects {
-				if obj.Key == prefix || seen[obj.Key] || !placed(obj, sp, windows) {
+				if obj.Key == prefix || seen[obj.Key] || !in.s.AllowedEmailKey(obj.Key) || !placed(obj, sp, windows) {
 					continue
 				}
 				seen[obj.Key] = true
@@ -217,7 +217,7 @@ func (in *Inbox) ViewPage(ctx context.Context, ranges []DateRange, pageSize int,
 			}
 			state.ContinuationToken = page.NextToken
 			for _, obj := range page.Objects {
-				if obj.Key == prefix || !placed(obj, sp, windows) {
+				if obj.Key == prefix || !in.s.AllowedEmailKey(obj.Key) || !placed(obj, sp, windows) {
 					continue
 				}
 				state.Pending = append(state.Pending, PendingObject{

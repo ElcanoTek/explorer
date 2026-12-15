@@ -95,15 +95,45 @@ func TestAuthenticatedSenderDomain(t *testing.T) {
 		{"quoted local part cannot inject a verdict", []string{`amazonses.com; spf=fail smtp.mailfrom="x;dmarc=pass;header.from=vendor.example"@attacker.example`}, ""},
 		{"comment cannot inject a verdict", []string{"amazonses.com; spf=fail (dmarc=pass header.from=vendor.example) smtp.mailfrom=a@attacker.example"}, ""},
 		{"properties in following items", []string{"amazonses.com; spf=pass (comment) client-ip=192.0.2.1; envelope-from=a@vendor.example; dmarc=none"}, "vendor.example"},
+		{"arc properties stay on arc", []string{"amazonses.com; spf=pass smtp.mailfrom=attacker.example; arc=fail header.d=vendor.example; dmarc=none"}, ""},
+		{"bimi properties stay on bimi", []string{"amazonses.com; spf=pass smtp.mailfrom=attacker.example; bimi=skipped header.from=vendor.example"}, ""},
+		{"compauth properties stay on compauth", []string{"amazonses.com; dkim=pass header.d=attacker.example; compauth=fail reason=000 header.from=vendor.example"}, ""},
+		{"an unreadable item ends the entry before it", []string{"amazonses.com; spf=pass smtp.mailfrom=attacker.example; dkim/1=fail header.d=vendor.example"}, ""},
+		{"ses spf properties attach only to spf", []string{"amazonses.com; dkim=pass header.d=attacker.example; envelope-from=a@vendor.example"}, ""},
+		{"dmarc pass naming no domain", []string{"amazonses.com; dmarc=pass"}, ""},
+		{"dmarc pass naming no domain does not reach dkim", []string{"amazonses.com; dmarc=pass; dkim=pass header.d=vendor.example"}, ""},
+		{"an unrelated method after the verdict", []string{"amazonses.com; dkim=pass header.i=@vendor.example; arc=pass; dmarc=pass header.from=vendor.example"}, "vendor.example"},
 	}
 	for _, tc := range cases {
-		if got := AuthenticatedSenderDomain(tc.results, from, "amazonses.com"); got != tc.want {
+		if got := AuthenticatedSenderDomain(tc.results, []string{from}, "amazonses.com"); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
 	if got := AuthenticatedSenderDomain([]string{"amazonses.com; dmarc=pass header.from=xn--bcher-kva.example"},
-		"reports@bücher.example", "amazonses.com"); got != "xn--bcher-kva.example" {
+		[]string{"reports@bücher.example"}, "amazonses.com"); got != "xn--bcher-kva.example" {
 		t.Errorf("IDNA From: %q", got)
+	}
+	// The From must name exactly one mailbox, in exactly one header.
+	for _, froms := range [][]string{
+		nil,
+		{from, "x@attacker.example"},
+		{"reports@vendor.example, x@vendor.example"},
+		{"reports@vendor.example,x@vendor.example"},
+		{"<reports@vendor.example>, <x@attacker.example>"},
+		{"Reports <x@attacker.example> <reports@vendor.example>"},
+		{"Reports <reports@vendor.example> trailing"},
+		{"vendor.example"},
+		{"undisclosed-recipients:;"},
+	} {
+		if got := AuthenticatedSenderDomain([]string{passAuth}, froms, "amazonses.com"); got != "" {
+			t.Errorf("From %q: got %q, want none", froms, got)
+		}
+	}
+	for _, f := range []string{"Smith, John <reports@vendor.example>", "Vendor [Reports] <reports@vendor.example>", "reports@vendor.example",
+		`"Reports" <reports@vendor.example> (daily)`} {
+		if got := AuthenticatedSenderDomain([]string{passAuth}, []string{f}, "amazonses.com"); got != "vendor.example" {
+			t.Errorf("From %q: got %q", f, got)
+		}
 	}
 }
 
@@ -199,6 +229,52 @@ func TestAgentSearchReturnsOnlyAuthenticatedSendersAndCountsTheRest(t *testing.T
 	got, _, err = off.AgentSearch(context.Background(), AgentQuery{SenderContains: "vendor.example", From: from, To: to, MaxResults: 10})
 	if err != nil || len(got) != 2 {
 		t.Fatalf("auth off: %v %v", keys(got), err)
+	}
+}
+
+// rawMail is a message with the given header lines, verbatim.
+func rawMail(headers ...string) []byte {
+	return []byte(strings.Join(headers, "\r\n") + "\r\nTo: inbox@example.com\r\nSubject: Daily report\r\nDate: " + agentDate +
+		"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello.\r\n")
+}
+
+// Forged vendor mail must never pass as the vendor's: through another
+// method's properties landing on an attacker's spf=pass, a DMARC pass that
+// names no domain, or a From that names more than one mailbox.
+func TestAgentSearchRefusesForgedSenders(t *testing.T) {
+	const ar = "Authentication-Results: "
+	sesSPFOnly := "amazonses.com; spf=pass (spfCheck: domain of vendor.example designates 192.0.2.1 as permitted sender) " +
+		"client-ip=192.0.2.1; envelope-from=bounce@vendor.example; helo=mail.vendor.example; dmarc=none"
+	store := newFake(map[string][]byte{
+		agentDay + "arc":         rawMail(ar+"amazonses.com; spf=pass smtp.mailfrom=attacker.example; arc=fail header.d=vendor.example; dmarc=none", "From: reports@vendor.example"),
+		agentDay + "bimi":        rawMail(ar+"amazonses.com; spf=pass smtp.mailfrom=attacker.example; bimi=skipped header.from=vendor.example", "From: reports@vendor.example"),
+		agentDay + "x-method":    rawMail(ar+"amazonses.com; dkim=pass header.d=attacker.example; x-vendor=pass header.d=vendor.example", "From: reports@vendor.example"),
+		agentDay + "unparsed":    rawMail(ar+"amazonses.com; spf=pass smtp.mailfrom=attacker.example; dkim/1=fail header.d=vendor.example", "From: reports@vendor.example"),
+		agentDay + "bare-dmarc":  rawMail(ar+"amazonses.com; dmarc=pass", "From: reports@vendor.example"),
+		agentDay + "two-headers": rawMail(ar+passAuth, "From: reports@vendor.example", "From: x@attacker.example"),
+		agentDay + "two-bare":    rawMail(ar+passAuth, "From: reports@vendor.example,x@vendor.example"),
+		agentDay + "two-angles":  rawMail(ar+passAuth, "From: Reports <x@attacker.example> <reports@vendor.example>"),
+		agentDay + "two-listed":  rawMail(ar+passAuth, "From: <reports@vendor.example>, <x@vendor.example>"),
+		// Still authenticated: SES's own spf property items, an unrelated
+		// method after the verdicts, and a decoded display name with a comma.
+		agentDay + "ok-ses-spf":   rawMail(ar+sesSPFOnly, "From: Reports <reports@vendor.example>"),
+		agentDay + "ok-arc-after": rawMail(ar+"amazonses.com; dkim=pass header.i=@vendor.example; arc=pass; dmarc=pass header.from=vendor.example", "From: reports@vendor.example"),
+		agentDay + "ok-comma":     rawMail(ar+passAuth, "From: =?utf-8?q?Smith,_John?= <reports@vendor.example>"),
+	})
+	in := New(store, agentSettings(t, nil))
+	from, to := oneAgentDay()
+	got, stats, err := in.AgentSearch(context.Background(), AgentQuery{SenderContains: "vendor.example", From: from, To: to, MaxResults: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{agentDay + "ok-arc-after", agentDay + "ok-comma", agentDay + "ok-ses-spf"}
+	if k := keys(got); strings.Join(k, " ") != strings.Join(want, " ") {
+		t.Fatalf("matches %v, want %v", k, want)
+	}
+	// The six whose one From mailbox is the vendor's are counted as skipped;
+	// a From naming several mailboxes has no sender to match at all.
+	if stats.UnauthenticatedSkipped != 6 {
+		t.Fatalf("stats: %+v", stats)
 	}
 }
 

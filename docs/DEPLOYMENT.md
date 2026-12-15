@@ -373,7 +373,7 @@ has been verified and your retention policy allows its secure disposal.
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `EMAIL_S3_BUCKET` | **yes** | *(empty)* | Bucket holding SES-written MIME objects. Empty, an example value (such as `my-email-archive`) or not a bucket name ⇒ the service refuses to start. |
-| `EMAIL_S3_PREFIX` | no | `emails/` | Archive prefix. Also a security boundary: `is_allowed_s3_key` refuses any key not under it (or under the literal head of the date format). Keep the trailing slash. Empty ⇒ the service refuses to start, because the boundary would be the whole bucket. |
+| `EMAIL_S3_PREFIX` | no | `emails/` | Archive prefix. Also a security boundary: `is_allowed_s3_key` refuses any key not under it (or under the literal head of the date format). A missing trailing slash is added, so the boundary always ends at a whole path segment (`clientA` never admits `clientA_other/`). Empty ⇒ the service refuses to start, because the boundary would be the whole bucket. |
 | `EMAIL_S3_ALLOW_WHOLE_BUCKET` | no | `0` | Set to `1` only when the mail really is at the bucket root: it says an empty `EMAIL_S3_PREFIX` is intended. |
 | `EMAIL_S3_DATE_PREFIX_FORMAT` | no | `emails/%Y/%m/%d/` | `strftime` pattern expanded to one prefix per day of the requested range. Must be a *key prefix* — normally starts with `EMAIL_S3_PREFIX` and ends with `/`. Empty string disables per-day scanning and lists the whole prefix on every search. |
 | `EMAIL_S3_MAX_DATE_PREFIX_DAYS` | no | `62` | Widest span still expanded per day. Wider spans fall back to one LIST of the root prefix, and also cap what the UI accepts in one search. |
@@ -399,7 +399,7 @@ them.
 |---|---|---|---|
 | `EMAIL_SENDER_AUTH` | no | `required` | Return only mail whose From domain the receiver authenticated (DMARC, or aligned SPF/DKIM). `off` restores the forgeable header-text sender match; every result then carries a warning. |
 | `EMAIL_AUTHSERV_ID` | no | `amazonses.com` | The receiver's authserv-id; only the topmost `Authentication-Results` carrying it is read. |
-| `EMAIL_S3_ARCHIVE_PREFIX` | no | `emails/attachments/` | The link archiver's cached payloads and manifests (production-support `ses-s3`). Never returned as mail; `get_download_link` serves cached copies from it. |
+| `EMAIL_S3_ARCHIVE_PREFIX` | no | `emails/attachments/` | The link archiver's cached payloads and manifests (production-support `ses-s3`). Never listed or opened as mail (web UI `s3_key`, inbox listings, API); `get_download_link` serves cached copies from it. A missing trailing `/` is added. |
 | `EXPLORER_API_TOKEN_DB` | no | `/var/lib/explorer/api_tokens.db` | Token database (hashes only), private to the service user. Back it up with the access database. |
 | `EXPLORER_API_MAX_SECONDS` | no | `240` | One API/MCP call is stopped after this (below the server's 5-minute write timeout). |
 

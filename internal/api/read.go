@@ -42,9 +42,6 @@ func (a *API) allowedEmailKey(key string) bool {
 	if key == "" || len(key) > 1024 || strings.ContainsFunc(key, func(r rune) bool { return r < 32 || r == 127 }) {
 		return false
 	}
-	if a.settings.ArchivePrefix != "" && strings.HasPrefix(key, a.settings.ArchivePrefix) {
-		return false
-	}
 	return a.settings.AllowedEmailKey(key)
 }
 
