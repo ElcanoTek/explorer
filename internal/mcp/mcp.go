@@ -275,8 +275,12 @@ func writeRPCError(w http.ResponseWriter, id json.RawMessage, code int, message 
 }
 
 // originAllowed is the spec's DNS-rebinding guard: a browser Origin must be
-// this host (the request's, or EXPLORER_PUBLIC_URL's). Server-to-server
-// callers (Fleet) send none.
+// EXPLORER_PUBLIC_URL's host, or with EXPLORER_DEV_MODE=1 a loopback host
+// (localhost, 127.0.0.1, [::1], any port). The request's own Host header is
+// never the reference: after DNS rebinding, a hostile page reaches Explorer
+// under its own name and sends that name as both Host and Origin. With no
+// public URL configured, no browser origin passes. Server-to-server callers
+// (Fleet) send none.
 func (s *Server) originAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -286,8 +290,16 @@ func (s *Server) originAllowed(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	got := strings.ToLower(u.Host)
-	return got == strings.ToLower(r.Host) || (s.api.PublicHost() != "" && got == s.api.PublicHost())
+	if public := s.api.PublicHost(); public != "" && strings.ToLower(u.Host) == public {
+		return true
+	}
+	if s.api.DevMode() {
+		switch strings.ToLower(u.Hostname()) {
+		case "localhost", "127.0.0.1", "::1":
+			return true
+		}
+	}
+	return false
 }
 
 func isJSONObject(raw json.RawMessage) bool {

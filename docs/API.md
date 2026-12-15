@@ -56,8 +56,11 @@ EXPLORER_API_TOKEN=explorer_…
 (the same transport as Lens). One JSON-RPC message per POST; batches are
 refused. Methods: `initialize`, `ping`, `tools/list`, `tools/call`.
 Notifications get `202`. `GET`/`DELETE` are `405`: there is no SSE stream or
-session. A browser `Origin` header must be this host (the request's or
-`EXPLORER_PUBLIC_URL`'s); server-to-server callers send none.
+session. A browser `Origin` header must be `EXPLORER_PUBLIC_URL`'s host
+(with `EXPLORER_DEV_MODE=1`, a loopback host also passes); the request's own
+`Host` is not trusted for this, because DNS rebinding lets a hostile page
+send its own name as both. With no public URL set, browser origins are
+refused. Server-to-server callers send none.
 
 Tools (all `readOnlyHint: true`; names, schemas and descriptions are in
 `internal/mcp/tools.json`):

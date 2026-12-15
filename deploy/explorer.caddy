@@ -5,11 +5,17 @@
 {{HOSTNAME}} {
 	reverse_proxy 127.0.0.1:8080
 
+	# HSTS is Caddy's alone, set on every response, its own error pages
+	# included. The other three Explorer sets on every response it answers,
+	# sometimes stricter (the sign-in callback sends Referrer-Policy
+	# no-referrer), so "?" makes them defaults: Caddy adds one only when
+	# Explorer's response has none, and never doubles or replaces it. A "?"
+	# defers its whole block, so HSTS stays in a line of its own.
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
+		?X-Content-Type-Options "nosniff"
+		?X-Frame-Options "DENY"
+		?Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
 	# Access log, redacted. Explorer's URLs carry client data in the query

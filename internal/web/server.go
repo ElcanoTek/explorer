@@ -127,6 +127,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /email", s.handleEmail)
 	mux.HandleFunc("GET /attachment", s.handleAttachment)
 	mux.HandleFunc("GET /{$}", s.handleInbox)
+	mux.HandleFunc("POST /{$}", s.handleInbox)
 	mux.HandleFunc("GET /outbox", s.handleOutbox)
 	// Programmatic surfaces (Fleet's agents): scoped bearer tokens, never the
 	// browser session, so the sign-in and session middleware skip them (see
@@ -475,10 +476,13 @@ func safeLocalPath(raw, def string) string {
 	return raw
 }
 
-// requestURL reconstructs the browser-visible URL. X-Forwarded-Proto is only
-// believed from the loopback reverse proxy (Caddy), as uvicorn's
+// requestURL reconstructs the browser-visible URL.
+func requestURL(r *http.Request) string { return requestOrigin(r) + r.URL.RequestURI() }
+
+// requestOrigin is the browser-visible origin (scheme://host). X-Forwarded-Proto
+// is only believed from the loopback reverse proxy (Caddy), as uvicorn's
 // --forwarded-allow-ips=127.0.0.1 did.
-func requestURL(r *http.Request) string {
+func requestOrigin(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
@@ -490,7 +494,7 @@ func requestURL(r *http.Request) string {
 			}
 		}
 	}
-	return scheme + "://" + r.Host + r.URL.RequestURI()
+	return scheme + "://" + r.Host
 }
 
 // errorIs reports whether err is a cancellation or deadline.

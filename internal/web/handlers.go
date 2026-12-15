@@ -144,7 +144,17 @@ func (s *Server) handleBackchannel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleLogout signs out. Both modes require a same-origin POST with the
+// page's CSRF token (formPostAllowed), so another site cannot sign a person
+// out of every Elcano app with a hidden form.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		jsonError(w, http.StatusBadRequest, "Invalid form")
+		return
+	}
+	if !s.formPostAllowed(w, r, "logout", r.PostForm.Get("csrf_token")) {
+		return
+	}
 	sess := sessionFrom(r)
 	p, ok := s.auth.(*centralProvider)
 	if !ok {
@@ -152,16 +162,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, s.settings.AuthLoginURL+"/logout", http.StatusSeeOther)
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		jsonError(w, http.StatusBadRequest, "Invalid form")
-		return
-	}
-	token := p.sessionToken(r)
-	if !centralauth.VerifyCSRF(token, r.PostForm.Get("csrf_token")) {
-		jsonError(w, http.StatusForbidden, "Invalid CSRF token")
-		return
-	}
-	p.store.RevokeSession(token)
+	p.store.RevokeSession(p.sessionToken(r))
 	sess.clear()
 	// Logging out means signing out of every Elcano app: hand the browser to
 	// Auth's RP-initiated logout, which ends the central session, fans a

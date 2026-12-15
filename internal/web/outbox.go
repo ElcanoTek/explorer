@@ -95,9 +95,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 		Limit:             outboxLimit,
 		Searched:          mode == "view" || legacy || q.Get("run_search") == "1",
 	}
-	if p, ok := s.auth.(*centralProvider); ok {
-		page.CSRFToken = p.csrfToken(r)
-	}
+	page.CSRFToken = s.csrfToken(r)
 	// The fuzzy fields start as Subject and Recipients; once the form is
 	// submitted, its checkboxes say.
 	submitted := q.Get("run_search") == "1"

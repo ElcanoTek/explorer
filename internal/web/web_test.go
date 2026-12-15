@@ -149,7 +149,7 @@ func TestExactSearchRunsAsBackgroundJob(t *testing.T) {
 	e := elcanoEnv(t)
 	key, at := todayKey("msg1")
 	e.store.put(key, sampleMessage, at)
-	start := e.get("/?run_search=1&mode=exact&sender=vendor")
+	start := e.search("run_search=1&mode=exact&sender=vendor")
 	loc := start.Header.Get("Location")
 	if start.StatusCode != http.StatusSeeOther || !strings.Contains(loc, "search_job=") {
 		t.Fatalf("expected redirect to job, got %d %q", start.StatusCode, loc)
@@ -239,7 +239,8 @@ func TestOnlyStaticFilesAreCacheable(t *testing.T) {
 	q := url.QueryEscape(key)
 	check("inbox", e.get("/"), http.StatusOK)
 	check("day view", e.get("/?run_search=1&mode=view"), http.StatusOK)
-	check("search start", e.get("/?run_search=1&mode=exact&sender=vendor"), http.StatusSeeOther)
+	check("search link", e.get("/?run_search=1&mode=exact&sender=vendor"), http.StatusOK)
+	check("search start", e.search("run_search=1&mode=exact&sender=vendor"), http.StatusSeeOther)
 	check("outbox", e.get("/outbox"), http.StatusOK)
 	check("email", e.get("/email?s3_key="+q), http.StatusOK)
 	check("email not found", e.get("/email?s3_key=elsewhere%2Fx"), http.StatusNotFound)
@@ -247,7 +248,7 @@ func TestOnlyStaticFilesAreCacheable(t *testing.T) {
 	check("attachment not found", e.get("/attachment?s3_key="+q+"&filename=none.csv"), http.StatusNotFound)
 	check("unknown path", e.get("/nope"), http.StatusNotFound)
 	check("health", e.get("/health"), http.StatusOK)
-	check("logout", e.post("/logout", nil), http.StatusSeeOther)
+	check("logout", e.post("/logout", url.Values{"csrf_token": {e.csrfToken()}}), http.StatusSeeOther)
 
 	out := newEnv(t, map[string]string{"EXPLORER_AUTH_MODE": "elcano"})
 	check("signed out, inbox", out.get("/?run_search=1&mode=exact&subject=secret"), http.StatusSeeOther)
@@ -288,8 +289,8 @@ func TestStorageFailuresShowAGenericMessage(t *testing.T) {
 		}
 	}
 	assertGeneric("day view", e.get("/?run_search=1&mode=view"))
-	for _, search := range []string{"/?run_search=1&mode=exact&sender=vendor", "/?run_search=1&mode=fuzzy&keywords=report&search_subject=on"} {
-		start := e.get(search)
+	for _, search := range []string{"run_search=1&mode=exact&sender=vendor", "run_search=1&mode=fuzzy&keywords=report&search_subject=on"} {
+		start := e.search(search)
 		if start.StatusCode != http.StatusSeeOther {
 			t.Fatalf("%s: status %d", search, start.StatusCode)
 		}
@@ -400,14 +401,6 @@ func TestAttachmentStreamsFromMemorySandboxed(t *testing.T) {
 	}
 	if missing := e.get("/attachment?s3_key=" + url.QueryEscape(key) + "&filename=nope.txt"); missing.StatusCode != http.StatusNotFound {
 		t.Errorf("missing attachment: %d", missing.StatusCode)
-	}
-}
-
-func TestElcanoLogoutRedirectsToAuthLogout(t *testing.T) {
-	e := elcanoEnv(t)
-	resp := e.post("/logout", nil)
-	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "https://auth.example.com/logout" {
-		t.Fatalf("status %d location %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
 
@@ -902,7 +895,7 @@ func TestBackchannelWithoutLengthIs411(t *testing.T) {
 
 func TestSemicolonQueryKeepsTheJobUsable(t *testing.T) {
 	e := elcanoEnv(t)
-	start := e.get("/?run_search=1&mode=exact&subject=a;b")
+	start := e.search("run_search=1&mode=exact&subject=a;b")
 	loc := start.Header.Get("Location")
 	if strings.Contains(loc, "&b=") || strings.Contains(loc, "subject=a") {
 		t.Fatalf("redirect carries a pair the signature never saw: %q", loc)

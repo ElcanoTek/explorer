@@ -56,6 +56,14 @@ var intentionalDifferences = map[string]struct{ want, why string }{
 		`<a href="https://example.com/" rel="nofollow">https://example.com/</a>&quot;&gt;&lt;img src=x onerror=alert(1)&gt;`,
 		"linkify stops a URL at an escaped quote or angle bracket; bleach carried the escaped markup into the href.",
 	},
+	"table": {
+		"<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>",
+		"a sender's class is dropped (only gmail_quote is kept): the body is shown inside Explorer's page, where it would pick up Explorer's and Flag's styles.",
+	},
+	"class_kept_style_dropped": {
+		"<div>d</div>",
+		"a sender's class is dropped (only gmail_quote is kept), for the same reason as the table case.",
+	},
 	// Go-only: the Go sanitizer drops every SVG/MathML element with its
 	// content, where nh3 unwrapped a lone <math> root and kept its text.
 	// Losing text from MathML is harmless; never unwrapping foreign
@@ -287,14 +295,38 @@ func TestLocalAttachmentImagesStillRender(t *testing.T) {
 }
 
 // A link that opens a new window must not hand the opened page
-// window.opener or a Referer, whatever rel the sender wrote.
+// window.opener or a Referer, whatever rel the sender wrote. The sender's
+// "opener" token is removed from every link, so no rel asks for the opener.
 func TestNewWindowLinksGetSafeRel(t *testing.T) {
 	for in, want := range map[string]string{
 		`<a href="https://example.com" target="_blank">x</a>`:                           `<a href="https://example.com" target="_blank" rel="noopener noreferrer nofollow">x</a>`,
-		`<a href="https://example.com" rel="opener" target="_blank">x</a>`:              `<a href="https://example.com" rel="opener noopener noreferrer nofollow" target="_blank">x</a>`,
+		`<a href="https://example.com" rel="opener" target="_blank">x</a>`:              `<a href="https://example.com" rel="noopener noreferrer nofollow" target="_blank">x</a>`,
+		`<a href="https://example.com" rel="author OPENER" target="_blank">x</a>`:       `<a href="https://example.com" rel="author noopener noreferrer nofollow" target="_blank">x</a>`,
+		`<a href="https://example.com" rel="opener">x</a>`:                              `<a href="https://example.com" rel="nofollow">x</a>`,
 		`<a href="https://example.com" rel="NoOpener" target="x">x</a>`:                 `<a href="https://example.com" rel="NoOpener noreferrer nofollow" target="x">x</a>`,
 		`<a href="https://example.com" rel="noreferrer noopener" target="_blank">x</a>`: `<a href="https://example.com" rel="noreferrer noopener nofollow" target="_blank">x</a>`,
 		`<a href="https://example.com" rel="author">x</a>`:                              `<a href="https://example.com" rel="author nofollow">x</a>`,
+	} {
+		if got := RenderHTMLPreview(in); got != want {
+			t.Errorf("%q\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// Email HTML is shown inside Explorer's own page, where a sender's class
+// would pick up Explorer's and Flag's styles (a fixed full-screen .modal, a
+// .btn that looks like Explorer's own button). Only gmail_quote survives,
+// alone: email.js collapses quoted replies by it, and Explorer does not
+// style it.
+func TestClassesAreDroppedButGmailQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		`<div class="modal">x</div>`:                             `<div>x</div>`,
+		`<span class="btn btn-primary">Pay</span>`:               `<span>Pay</span>`,
+		`<div class="ds-app-header gmail_quote">q</div>`:         `<div class="gmail_quote">q</div>`,
+		`<div class=" gmail_quote ">q</div>`:                     `<div class="gmail_quote">q</div>`,
+		`<div class="gmail_quote_x">q</div>`:                     `<div>q</div>`,
+		`<a href="https://example.com" class="btn">x</a>`:        `<a href="https://example.com" rel="nofollow">x</a>`,
+		`<table class="t"><tr><td class="c">1</td></tr></table>`: `<table><tbody><tr><td>1</td></tr></tbody></table>`,
 	} {
 		if got := RenderHTMLPreview(in); got != want {
 			t.Errorf("%q\n got %q\nwant %q", in, got, want)

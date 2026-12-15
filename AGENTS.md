@@ -204,6 +204,13 @@ in ElcanoTek/flag, not patched here.
   may not carry `style=""`.
   Attachments are served with `sandbox` and active types as
   `application/octet-stream`.
+- **State changes are same-origin POSTs.** Starting or cancelling a
+  background search and signing out are POSTs that pass `formPostAllowed`
+  (`internal/web/csrf.go`): `Sec-Fetch-Site`/`Origin` must be Explorer's own
+  origin and the form must carry the CSRF token (bound to the central
+  session, or in Elcano mode to the browser's UI session). A GET never
+  starts a search: a search link shows the form filled in. Email HTML keeps
+  no `class` but `gmail_quote` and no `rel="opener"`.
 - **`isAllowedS3Key`** is the S3 prefix boundary for the `s3_key` parameter; do
   not loosen it without a test proving the new bound.
 - **Logs carry the path, never the query.** Query strings hold search terms,
