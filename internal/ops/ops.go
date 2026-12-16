@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -205,7 +206,7 @@ func (e exitCodeError) Error() string { return fmt.Sprintf("exit status %d", e.c
 
 // passthroughPrefixes are the environment variables an elevated re-exec
 // keeps: sudo resets the environment, and a custom path or a scripted answer
-// must survive the hop (by name only; see sudoArgv).
+// must survive the hop (by name only, and never a secret; see sudoArgv).
 var passthroughPrefixes = []string{
 	"EXPLORER_", "AUTH_", "AWS_", "EMAIL_S3_", "ELCANO_",
 }
@@ -213,6 +214,26 @@ var passthroughPrefixes = []string{
 var passthroughNames = map[string]bool{
 	"SRC_DIR": true, "APP_DIR": true, "APP_USER": true, "DRY_RUN": true,
 	"TERM": true, "EDITOR": true, "VISUAL": true,
+}
+
+// secretNameRE marks a name as secret-bearing. It is deliberately broad: a
+// setting wrongly taken for a secret only has to come from .env, a prompt or
+// a root shell, while a secret wrongly kept lands in the system log.
+var secretNameRE = regexp.MustCompile(`(?i)SECRET|TOKEN|PASS|KEY|CREDENTIAL|PRIVATE`)
+
+// notSecretNames are the settings Explorer reads that secretNameRE catches
+// but whose value is not a secret: a public key, a path, a switch.
+var notSecretNames = map[string]bool{
+	"AUTH_SIGNING_PUBKEY":           true, // the auth service's public key
+	"AUTH_SIGNING_PREVIOUS_PUBKEYS": true, // its earlier public keys
+	"AWS_SHARED_CREDENTIALS_FILE":   true, // a path
+	"ELCANO_PASSPHRASE_FILE":        true, // a path
+	"EXPLORER_API_TOKEN_DB":         true, // a path
+	"EXPLORER_KEEP_SSH_PASSWORDS":   true, // a switch
+}
+
+func secretBearing(name string) bool {
+	return secretNameRE.MatchString(name) && !notSecretNames[name]
 }
 
 // elevate re-executes the current command through sudo when not root.
@@ -231,34 +252,64 @@ func elevate(verb string, args []string) (code int, done bool) {
 		fmt.Fprintf(os.Stderr, "error: `explorer %s` needs root; run it as root (sudo is not installed)\n", verb)
 		return 1, true
 	}
-	argv := sudoArgv(self, verb, args, os.Environ())
-	if err := syscall.Exec(sudo, argv, os.Environ()); err != nil { //nolint:gosec // G204: fixed system commands with installer-built arguments.
+	environ := os.Environ()
+	argv, withheld := sudoArgv(self, verb, args, environ)
+	if len(withheld) > 0 {
+		fmt.Fprintf(os.Stderr, "note: not passing %s through sudo, which would write the value to the system log; "+
+			"the command reads secrets from the app's .env (explorer env edit) or asks for them. "+
+			"To script one, run the command from a root shell.\n", strings.Join(withheld, ", "))
+		environ = withoutNames(environ, withheld)
+	}
+	if err := syscall.Exec(sudo, argv, environ); err != nil { //nolint:gosec // G204: fixed system commands with installer-built arguments.
 		fmt.Fprintln(os.Stderr, "error: sudo:", err)
 		return 1, true
 	}
 	return 0, true
 }
 
-// sudoArgv is the command line elevate execs. The variables to keep are
-// only named, with --preserve-env, and sudo carries their values over from
-// this process's environment: a value (an AWS secret key, the session
-// secret, the auth client secret) never appears on the command line, which
-// any local user can read in /proc/<pid>/cmdline and which sudo logs. A
-// name that could not be listed safely (one holding a comma) is not kept.
-func sudoArgv(self, verb string, args, environ []string) []string {
+// sudoArgv is the command line elevate execs, and the secret-bearing names
+// it withheld. The variables to keep are only named, with --preserve-env,
+// and sudo carries their values over from this process's environment, so
+// no value appears on the command line, which any local user can read in
+// /proc/<pid>/cmdline. sudo does log every preserved variable with its
+// value (ENV=NAME=value in the sudo log, the journal and /var/log/secure),
+// so a secret (an AWS key, the session secret, the auth client secret, the
+// provision passphrase) is never kept: the elevated command reads it from
+// the root-owned .env it manages, or prompts for it. A name that could not
+// be listed safely (one holding a comma) is not kept either.
+func sudoArgv(self, verb string, args, environ []string) (argv, withheld []string) {
 	var keep []string
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")
-		if envNameRE.MatchString(name) && (passthroughNames[name] || hasAnyPrefix(name, passthroughPrefixes)) {
-			keep = append(keep, name)
+		kept := passthroughNames[name] || hasAnyPrefix(name, passthroughPrefixes)
+		if !kept || !envNameRE.MatchString(name) {
+			continue
 		}
+		if secretBearing(name) {
+			withheld = append(withheld, name)
+			continue
+		}
+		keep = append(keep, name)
 	}
-	argv := []string{"sudo"}
+	argv = []string{"sudo"}
 	if len(keep) > 0 {
 		argv = append(argv, "--preserve-env="+strings.Join(keep, ","))
 	}
 	argv = append(argv, "--", self, verb)
-	return append(argv, args...)
+	return append(argv, args...), withheld
+}
+
+// withoutNames is environ less the variables named, so sudo itself never
+// holds a withheld secret (a sudoers env_keep cannot carry it over either).
+func withoutNames(environ, names []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.Contains(names, name) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

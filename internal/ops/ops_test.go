@@ -834,30 +834,89 @@ func writeTestFile(t *testing.T, path, body string) {
 }
 
 // An elevated re-exec keeps the variables it needs (a custom path, a
-// scripted answer, credentials) but never puts a value on sudo's command
-// line, which any local user can read in /proc/<pid>/cmdline and sudo logs:
-// they are named with --preserve-env and their values travel in the
-// environment.
-func TestElevateKeepsValuesOffTheCommandLine(t *testing.T) {
+// scripted answer) by name with --preserve-env, so no value is on sudo's
+// command line, which any local user can read in /proc/<pid>/cmdline. sudo
+// still logs every preserved variable as ENV=NAME=value, so a secret is not
+// preserved at all: it is withheld and named back to the operator.
+func TestElevateNeverHandsSudoASecret(t *testing.T) {
 	environ := []string{
-		"AWS_SECRET_ACCESS_KEY=aws-secret-value", "AWS_SESSION_TOKEN=aws-session-value",
+		"AWS_ACCESS_KEY_ID=aws-id-value", "AWS_SECRET_ACCESS_KEY=aws-secret-value",
+		"AWS_SESSION_TOKEN=aws-session-value", "AWS_REGION=us-east-1",
 		"EXPLORER_SESSION_SECRET=session-secret-value", "AUTH_CLIENT_SECRET=client-secret-value",
-		"SRC_DIR=/srv/explorer-src", "PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
+		"EXPLORER_PROVISION_PASSPHRASE=passphrase-value", "ELCANO_PASSPHRASE_FILE=/etc/elcano/passphrase",
+		"AUTH_SIGNING_PUBKEY=public-key-value", "EMAIL_S3_BUCKET=archive.example",
+		"SRC_DIR=/srv/explorer-src", "TERM=xterm", "PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
 	}
-	argv := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
-	line := strings.Join(argv, " ")
-	for _, kv := range environ {
-		if _, value, _ := strings.Cut(kv, "="); strings.Contains(line, value) && value != "1" {
-			t.Errorf("sudo command line carries the value of %s: %q", kv, line)
-		}
-	}
+	argv, withheld := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
 	want := []string{"sudo",
-		"--preserve-env=AWS_SECRET_ACCESS_KEY,AWS_SESSION_TOKEN,EXPLORER_SESSION_SECRET,AUTH_CLIENT_SECRET,SRC_DIR",
+		"--preserve-env=AWS_REGION,ELCANO_PASSPHRASE_FILE,AUTH_SIGNING_PUBKEY,EMAIL_S3_BUCKET,SRC_DIR,TERM",
 		"--", "/usr/local/bin/explorer", "update", "--from-source"}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv\n got %q\nwant %q", argv, want)
 	}
-	if got := sudoArgv("/x", "tls", nil, []string{"PATH=/usr/bin"}); !slices.Equal(got, []string{"sudo", "--", "/x", "tls"}) {
-		t.Fatalf("nothing to keep: %q", got)
+	wantWithheld := []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+		"EXPLORER_SESSION_SECRET", "AUTH_CLIENT_SECRET", "EXPLORER_PROVISION_PASSPHRASE"}
+	if !slices.Equal(withheld, wantWithheld) {
+		t.Fatalf("withheld\n got %q\nwant %q", withheld, wantWithheld)
+	}
+	line := strings.Join(argv, " ")
+	for _, kv := range environ {
+		name, value, _ := strings.Cut(kv, "=")
+		if strings.Contains(line, value) && value != "1" {
+			t.Errorf("sudo command line carries the value of %s: %q", name, line)
+		}
+	}
+
+	argv, withheld = sudoArgv("/x", "tls", nil, []string{"PATH=/usr/bin"})
+	if !slices.Equal(argv, []string{"sudo", "--", "/x", "tls"}) || withheld != nil {
+		t.Fatalf("nothing to keep: %q, withheld %q", argv, withheld)
+	}
+}
+
+// Every secret-bearing setting Explorer reads, and any future one named
+// the usual way under a kept prefix, stays out of --preserve-env.
+func TestElevatePreservesNoSecretBearingName(t *testing.T) {
+	secrets := []string{
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+		"AUTH_CLIENT_SECRET", "EXPLORER_SESSION_SECRET", "EXPLORER_PROVISION_PASSPHRASE",
+		"EXPLORER_API_TOKEN", "EXPLORER_ADMIN_PASSWORD", "AUTH_PRIVATE_KEY", "ELCANO_SIGNING_KEY",
+		"EMAIL_S3_SSE_CUSTOMER_KEY", "AWS_CREDENTIALS", "EXPLORER_DB_PASS",
+	}
+	environ := make([]string, 0, len(secrets))
+	for _, name := range secrets {
+		environ = append(environ, name+"=v")
+	}
+	argv, withheld := sudoArgv("/x", "bootstrap", nil, environ)
+	if !slices.Equal(argv, []string{"sudo", "--", "/x", "bootstrap"}) {
+		t.Fatalf("a secret-bearing name reached sudo: %q", argv)
+	}
+	if !slices.Equal(withheld, secrets) {
+		t.Fatalf("withheld\n got %q\nwant %q", withheld, secrets)
+	}
+}
+
+// The settings that look secret by name but hold a public key, a path or a
+// switch still reach the elevated command, as they did before.
+func TestElevateKeepsPublicLookalikes(t *testing.T) {
+	names := []string{"AUTH_SIGNING_PUBKEY", "AUTH_SIGNING_PREVIOUS_PUBKEYS", "AWS_SHARED_CREDENTIALS_FILE",
+		"ELCANO_PASSPHRASE_FILE", "EXPLORER_API_TOKEN_DB", "EXPLORER_KEEP_SSH_PASSWORDS"}
+	environ := make([]string, 0, len(names))
+	for _, name := range names {
+		environ = append(environ, name+"=v")
+	}
+	argv, withheld := sudoArgv("/x", "bootstrap", nil, environ)
+	want := []string{"sudo", "--preserve-env=" + strings.Join(names, ","), "--", "/x", "bootstrap"}
+	if !slices.Equal(argv, want) || withheld != nil {
+		t.Fatalf("argv %q withheld %q, want %q", argv, withheld, want)
+	}
+}
+
+// A withheld secret is also taken out of the environment sudo itself gets,
+// so a sudoers env_keep cannot carry it across.
+func TestWithoutNamesDropsOnlyTheNamed(t *testing.T) {
+	got := withoutNames([]string{"AWS_SECRET_ACCESS_KEY=s", "AWS_REGION=r", "PATH=/usr/bin", "AWS_SECRET_ACCESS_KEY_X=y"},
+		[]string{"AWS_SECRET_ACCESS_KEY"})
+	if want := []string{"AWS_REGION=r", "PATH=/usr/bin", "AWS_SECRET_ACCESS_KEY_X=y"}; !slices.Equal(got, want) {
+		t.Fatalf("got %q want %q", got, want)
 	}
 }
