@@ -739,21 +739,20 @@ CLI and the server always agree on paths and configuration. Verbs that need
 root re-run themselves through `sudo`. Everything it does is also doable by
 hand.
 
-The re-run keeps the operator's `EXPLORER_*`, `AUTH_*`, `AWS_*`,
-`EMAIL_S3_*` and `ELCANO_*` variables, plus `SRC_DIR`, `APP_DIR`,
-`APP_USER`, `DRY_RUN`, `TERM`, `EDITOR` and `VISUAL`, by name with
+The re-run keeps an exact list of the operator's variables that the CLI
+reads and that never hold a secret (paths such as `SRC_DIR` or
+`EXPLORER_APP_DIR`, switches such as `DRY_RUN` or `EXPLORER_UPDATE_YES`,
+bootstrap answers such as `EMAIL_S3_BUCKET`, `AWS_REGION` or
+`AUTH_SIGNING_PUBKEY`, plus `TERM`, `EDITOR` and `VISUAL`; the list is
+`passthroughNames` in `internal/ops/ops.go`), by name with
 `sudo --preserve-env=NAMES`, so no value is on the command line. sudo does
-write each kept variable to its log with its value (`ENV=NAME=value`), so a
-variable whose name marks it as a secret (one containing `SECRET`, `TOKEN`,
-`PASS`, `KEY`, `CREDENTIAL` or `PRIVATE`, such as `AWS_SECRET_ACCESS_KEY`,
-`AUTH_CLIENT_SECRET`, `EXPLORER_SESSION_SECRET` or
-`EXPLORER_PROVISION_PASSPHRASE`) is not passed: the CLI names what it left
-out, and the elevated command reads secrets from `/opt/explorer/.env` or
-prompts for them. A few look-alikes that hold a public key, a path or a
-switch (`AUTH_SIGNING_PUBKEY`, `AUTH_SIGNING_PREVIOUS_PUBKEYS`,
-`AWS_SHARED_CREDENTIALS_FILE`, `ELCANO_PASSPHRASE_FILE`,
-`EXPLORER_API_TOKEN_DB`, `EXPLORER_KEEP_SSH_PASSWORDS`) are still kept. To
-script a secret into `explorer bootstrap` or `explorer provision`, export it
+write each kept variable to its log with its value (`ENV=NAME=value`), so
+nothing else is kept: not a secret the CLI reads (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AUTH_CLIENT_SECRET`, `EXPLORER_SESSION_SECRET`,
+`EXPLORER_PROVISION_PASSPHRASE`), not a listed URL that carries a user or
+password, and not any other variable, whatever its prefix. The CLI names the
+secrets and URLs it left out, and the elevated command reads secrets from
+`/opt/explorer/.env` or prompts for them. To script a secret into `explorer bootstrap` or `explorer provision`, export it
 in a root shell (`sudo -i`) and run the command there: a value written on a
 `sudo NAME=value ...` command line is logged by sudo too.
 
