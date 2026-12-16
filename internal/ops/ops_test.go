@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -834,30 +835,123 @@ func writeTestFile(t *testing.T, path, body string) {
 }
 
 // An elevated re-exec keeps the variables it needs (a custom path, a
-// scripted answer, credentials) but never puts a value on sudo's command
-// line, which any local user can read in /proc/<pid>/cmdline and sudo logs:
-// they are named with --preserve-env and their values travel in the
-// environment.
-func TestElevateKeepsValuesOffTheCommandLine(t *testing.T) {
+// switch, a scripted answer) by name with --preserve-env, so no value is on
+// sudo's command line, which any local user can read in /proc/<pid>/cmdline.
+// sudo still logs every preserved variable as ENV=NAME=value, so only exact
+// non-secret names are kept: a secret the CLI reads is withheld and named
+// back, and anything else under a familiar prefix (a cookie, a bearer token,
+// a credentialed URL) is simply not kept.
+func TestElevateNeverHandsSudoASecret(t *testing.T) {
 	environ := []string{
-		"AWS_SECRET_ACCESS_KEY=aws-secret-value", "AWS_SESSION_TOKEN=aws-session-value",
+		"AWS_ACCESS_KEY_ID=aws-id-value", "AWS_SECRET_ACCESS_KEY=aws-secret-value",
+		"AWS_SESSION_TOKEN=aws-session-value", "AWS_REGION=us-east-1",
 		"EXPLORER_SESSION_SECRET=session-secret-value", "AUTH_CLIENT_SECRET=client-secret-value",
-		"SRC_DIR=/srv/explorer-src", "PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
+		"EXPLORER_PROVISION_PASSPHRASE=passphrase-value", "ELCANO_PASSPHRASE_FILE=/etc/elcano/passphrase",
+		"ELCANO_AUTH=elcano-cookie-value", "AUTH_COOKIE=auth-cookie-value", "EXPLORER_SESSION=session-value",
+		"AUTH_BEARER=bearer-value", "AWS_ENDPOINT_URL_S3=https://user:url-secret@s3.example",
+		"EXPLORER_RELEASE_BASE_URL=https://user:release-secret@releases.example/",
+		"EXPLORER_BOOTSTRAP_LE_EMAIL=ops@example.com", "AUTH_SIGNING_PUBKEY=public-key-value",
+		"EMAIL_S3_BUCKET=archive.example", "SRC_DIR=/srv/explorer-src", "TERM=xterm",
+		"PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
 	}
-	argv := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
-	line := strings.Join(argv, " ")
-	for _, kv := range environ {
-		if _, value, _ := strings.Cut(kv, "="); strings.Contains(line, value) && value != "1" {
-			t.Errorf("sudo command line carries the value of %s: %q", kv, line)
-		}
-	}
+	argv, withheld := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
 	want := []string{"sudo",
-		"--preserve-env=AWS_SECRET_ACCESS_KEY,AWS_SESSION_TOKEN,EXPLORER_SESSION_SECRET,AUTH_CLIENT_SECRET,SRC_DIR",
+		"--preserve-env=AWS_REGION,ELCANO_PASSPHRASE_FILE,EXPLORER_BOOTSTRAP_LE_EMAIL,AUTH_SIGNING_PUBKEY,EMAIL_S3_BUCKET,SRC_DIR,TERM",
 		"--", "/usr/local/bin/explorer", "update", "--from-source"}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv\n got %q\nwant %q", argv, want)
 	}
-	if got := sudoArgv("/x", "tls", nil, []string{"PATH=/usr/bin"}); !slices.Equal(got, []string{"sudo", "--", "/x", "tls"}) {
-		t.Fatalf("nothing to keep: %q", got)
+	wantWithheld := []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "EXPLORER_SESSION_SECRET",
+		"AUTH_CLIENT_SECRET", "EXPLORER_PROVISION_PASSPHRASE", "EXPLORER_RELEASE_BASE_URL"}
+	if !slices.Equal(withheld, wantWithheld) {
+		t.Fatalf("withheld\n got %q\nwant %q", withheld, wantWithheld)
+	}
+	line := strings.Join(argv, " ")
+	for _, kv := range environ {
+		name, value, _ := strings.Cut(kv, "=")
+		if strings.Contains(line, value) && value != "1" {
+			t.Errorf("sudo command line carries the value of %s: %q", name, line)
+		}
+	}
+
+	argv, withheld = sudoArgv("/x", "tls", nil, []string{"PATH=/usr/bin"})
+	if !slices.Equal(argv, []string{"sudo", "--", "/x", "tls"}) || withheld != nil {
+		t.Fatalf("nothing to keep: %q, withheld %q", argv, withheld)
+	}
+}
+
+// Every Explorer setting the operator CLI's own code names must take a
+// side: kept across sudo (passthroughNames), withheld as a secret
+// (withheldSecrets), or read only from the app's .env (doctor's view of the
+// service configuration). A new setting fails here until someone decides,
+// so the allowlist cannot drift into keeping a secret by default.
+func TestElevatePassthroughCoversWhatOpsReads(t *testing.T) {
+	fromDotenvOnly := map[string]bool{
+		"AUTH_ALLOW_INSECURE_HTTP": true, "AUTH_HTTP_TIMEOUT_SECONDS": true,
+		"EXPLORER_AUTH_COOKIE_SECURE": true,
+	}
+	nameRE := regexp.MustCompile(`"((?:EXPLORER|AUTH|AWS|EMAIL_S3|ELCANO)_[A-Z0-9_]+)"`)
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range nameRE.FindAllStringSubmatch(string(src), -1) {
+			seen++
+			name := m[1]
+			sides := 0
+			for _, set := range []map[string]bool{passthroughNames, withheldSecrets, fromDotenvOnly} {
+				if set[name] {
+					sides++
+				}
+			}
+			if sides != 1 {
+				t.Errorf("%s: %s is in %d of passthroughNames, withheldSecrets and the .env-only list; it must be in exactly one", f, name, sides)
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("found no setting names: the scan is broken")
+	}
+	secretish := regexp.MustCompile(`(SECRET|TOKEN|PASSWORD|PASSPHRASE|_KEY|_KEY_ID|COOKIE|BEARER|CREDENTIALS)$`)
+	for name := range passthroughNames {
+		if secretish.MatchString(name) {
+			t.Errorf("passthroughNames keeps %s, whose name says it holds a secret; sudo would log its value", name)
+		}
+	}
+}
+
+func TestHasURLCredentials(t *testing.T) {
+	for value, want := range map[string]bool{
+		"https://user:secret@host.example/": true,
+		"https://user@host.example":         true,
+		"https://host.example/path?a=b@c":   false,
+		"https://host.example/release":      false,
+		"ops@example.com":                   false,
+		"/opt/explorer":                     false,
+		"":                                  false,
+		"https://us er:x@host\x00":          true, // unparsable with an @: withheld
+	} {
+		if got := hasURLCredentials(value); got != want {
+			t.Errorf("hasURLCredentials(%q) = %v, want %v", value, got, want)
+		}
+	}
+}
+
+// A withheld secret is also taken out of the environment sudo itself gets,
+// so a sudoers env_keep cannot carry it across.
+func TestWithoutNamesDropsOnlyTheNamed(t *testing.T) {
+	got := withoutNames([]string{"AWS_SECRET_ACCESS_KEY=s", "AWS_REGION=r", "PATH=/usr/bin", "AWS_SECRET_ACCESS_KEY_X=y"},
+		[]string{"AWS_SECRET_ACCESS_KEY"})
+	if want := []string{"AWS_REGION=r", "PATH=/usr/bin", "AWS_SECRET_ACCESS_KEY_X=y"}; !slices.Equal(got, want) {
+		t.Fatalf("got %q want %q", got, want)
 	}
 }

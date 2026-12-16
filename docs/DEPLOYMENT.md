@@ -151,7 +151,10 @@ sudo EXPLORER_BOOTSTRAP_NON_INTERACTIVE=1 \
 
 For a client deployment, use `EXPLORER_AUTH_MODE='central'` and also provide
 `AUTH_ISSUER_URL`, `EXPLORER_PUBLIC_URL`, `AUTH_CLIENT_ID`, and the registered
-`AUTH_CLIENT_SECRET`. After bootstrap, grant the first user access with
+`AUTH_CLIENT_SECRET`. sudo logs every `NAME=value` written on its command line, so
+export `AUTH_CLIENT_SECRET` (and any other secret) in a root shell
+(`sudo -i`) and run `bash /opt/explorer-src/scripts/bootstrap.sh` from there
+rather than putting it in the `sudo` line above. After bootstrap, grant the first user access with
 `sudo explorer access grant user@example.com`.
 
 Leave `EXPLORER_BOOTSTRAP_HOSTNAME` empty to skip the proxy entirely and
@@ -630,6 +633,7 @@ and never a cookie, token, message body or attachment.
 | Explorer error log | same journal | what failed and the storage or auth error. An S3 error can name the bucket, an object key or an AWS request id. This is why these stay in the service journal and the page or API response gets a fixed sentence | passwords, session cookies, CSRF tokens, bearer tokens, AWS credentials, message bodies, attachment content |
 | Access database (central mode) | `EXPLORER_ACCESS_DB` | access list (email, enabled, created/updated); sessions (token **hash**, subject, email, created, last seen, expiry, revoked); processed logout and access-provisioning events (event id, issuer, subject, version, times) | raw session tokens, anything about what a person searched or opened |
 | API token database | `EXPLORER_API_TOKEN_DB` | label, token prefix, token **hash**, scopes, created, last used, revoked | raw tokens, requests |
+| sudo log (operator CLI) | wherever sudo logs on the host: the journal, `/var/log/secure`, or a sudoers `logfile` | when a non-root operator runs a verb that needs root: user, terminal, working directory, the command (`explorer <verb>` and its arguments) and `ENV=NAME=value` for each variable the CLI keeps across sudo (paths, switches, scripted answers such as `EMAIL_S3_BUCKET` or `AWS_REGION`; see [Managing the service](#managing-the-service)) | the value of any secret-bearing variable: the CLI does not pass those through sudo |
 
 Search jobs and view cursors live in memory only and are dropped after 15
 idle minutes, a restart, or when the store is full (256 jobs, 2,048
@@ -734,6 +738,23 @@ must carry the filter, and its pattern is run against Explorer's own URLs
 CLI and the server always agree on paths and configuration. Verbs that need
 root re-run themselves through `sudo`. Everything it does is also doable by
 hand.
+
+The re-run keeps an exact list of the operator's variables that the CLI
+reads and that never hold a secret (paths such as `SRC_DIR` or
+`EXPLORER_APP_DIR`, switches such as `DRY_RUN` or `EXPLORER_UPDATE_YES`,
+bootstrap answers such as `EMAIL_S3_BUCKET`, `AWS_REGION` or
+`AUTH_SIGNING_PUBKEY`, plus `TERM`, `EDITOR` and `VISUAL`; the list is
+`passthroughNames` in `internal/ops/ops.go`), by name with
+`sudo --preserve-env=NAMES`, so no value is on the command line. sudo does
+write each kept variable to its log with its value (`ENV=NAME=value`), so
+nothing else is kept: not a secret the CLI reads (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AUTH_CLIENT_SECRET`, `EXPLORER_SESSION_SECRET`,
+`EXPLORER_PROVISION_PASSPHRASE`), not a listed URL that carries a user or
+password, and not any other variable, whatever its prefix. The CLI names the
+secrets and URLs it left out, and the elevated command reads secrets from
+`/opt/explorer/.env` or prompts for them. To script a secret into `explorer bootstrap` or `explorer provision`, export it
+in a root shell (`sudo -i`) and run the command there: a value written on a
+`sudo NAME=value ...` command line is logged by sudo too.
 
 | Command | Equivalent |
 |---|---|

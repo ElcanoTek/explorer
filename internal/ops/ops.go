@@ -17,9 +17,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -203,16 +204,55 @@ type exitCodeError struct{ code int }
 
 func (e exitCodeError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
 
-// passthroughPrefixes are the environment variables an elevated re-exec
-// keeps: sudo resets the environment, and a custom path or a scripted answer
-// must survive the hop (by name only; see sudoArgv).
-var passthroughPrefixes = []string{
-	"EXPLORER_", "AUTH_", "AWS_", "EMAIL_S3_", "ELCANO_",
+// passthroughNames are the environment variables an elevated re-exec keeps:
+// sudo resets the environment, and a custom path, a switch or a scripted
+// answer must survive the hop. The list is exact, never a prefix: sudo logs
+// every kept variable with its value (see sudoArgv), so a name is listed
+// only when its value is never a secret. TestElevatePassthroughCoversWhatOpsReads
+// makes every new setting the operator CLI reads take a side here or in
+// withheldSecrets.
+var passthroughNames = map[string]bool{
+	// Paths and service names (PathsFromEnv, hostsetup, release).
+	"SRC_DIR": true, "APP_DIR": true, "APP_USER": true,
+	"EXPLORER_SRC_DIR": true, "EXPLORER_APP_DIR": true, "EXPLORER_STATE_DIR": true,
+	"EXPLORER_BUILD_CACHE": true, "EXPLORER_SYSTEMD_DIR": true, "EXPLORER_TMPFILES_DIR": true,
+	"EXPLORER_CLI_TARGET": true, "EXPLORER_MOTD_TARGET": true, "EXPLORER_UPDATE_LOCK": true,
+	"EXPLORER_HEALTH_URL": true, "EXPLORER_HEALTH_ATTEMPTS": true, "EXPLORER_SERVICE": true,
+	"EXPLORER_CADDYFILE": true, "EXPLORER_CLOUD_DIR": true, "EXPLORER_HOSTS_FILE": true,
+	"ELCANO_PASSPHRASE_FILE": true,
+	// Signed releases.
+	"EXPLORER_COSIGN_BIN": true, "EXPLORER_COSIGN_CACHE": true, "EXPLORER_COSIGN_URL": true,
+	"EXPLORER_SIGSTORE_TRUSTED_ROOT": true, "EXPLORER_RELEASE_BASE_URL": true,
+	"EXPLORER_RELEASE_LATEST_URL": true, "EXPLORER_RELEASE_STAGING": true,
+	"EXPLORER_RELEASE_COMMIT": true, "EXPLORER_RELEASE_TAG": true,
+	// Update, rebuild and provision switches.
+	"EXPLORER_FROM_SOURCE": true, "EXPLORER_UPDATE_FROM_SOURCE": true, "EXPLORER_UPDATE_TAG": true,
+	"EXPLORER_UPDATE_BRANCH": true, "EXPLORER_UPDATE_YES": true, "EXPLORER_UPDATE_NO_PULL": true,
+	"EXPLORER_UPDATE_ALLOW_DOWNGRADE": true, "EXPLORER_UPDATE_BASE_SHA": true,
+	"EXPLORER_UPDATE_BINARY": true, "EXPLORER_UPDATE_BEFORE": true, "EXPLORER_UPDATE_AFTER": true,
+	"EXPLORER_UPDATE_LOCKED": true, "EXPLORER_PROVISION_CLIENT": true,
+	// Host setup switches.
+	"DRY_RUN": true, "EXPLORER_KEEP_COCKPIT": true, "EXPLORER_KEEP_SSH_PASSWORDS": true,
+	"EXPLORER_SET_HOSTNAME": true,
+	// Bootstrap's scripted answers that are not secrets.
+	"EXPLORER_BOOTSTRAP_NON_INTERACTIVE": true, "EXPLORER_BOOTSTRAP_PROVISION": true,
+	"EXPLORER_BOOTSTRAP_PROVISION_CLIENT": true, "EXPLORER_BOOTSTRAP_HOSTNAME": true,
+	"EXPLORER_BOOTSTRAP_SETUP_CADDY": true, "EXPLORER_BOOTSTRAP_USE_LETSENCRYPT": true,
+	"EXPLORER_BOOTSTRAP_LE_EMAIL": true, "EXPLORER_AUTH_MODE": true, "EXPLORER_PUBLIC_URL": true,
+	"EXPLORER_ACCESS_DB": true, "EXPLORER_SESSION_IDLE_SECONDS": true,
+	"EXPLORER_SESSION_ABSOLUTE_SECONDS": true, "AUTH_SIGNING_PUBKEY": true,
+	"AUTH_ISSUER_URL": true, "AUTH_CLIENT_ID": true, "EMAIL_S3_BUCKET": true, "AWS_REGION": true,
+	// The terminal and the editor `explorer env edit` opens.
+	"TERM": true, "EDITOR": true, "VISUAL": true,
 }
 
-var passthroughNames = map[string]bool{
-	"SRC_DIR": true, "APP_DIR": true, "APP_USER": true, "DRY_RUN": true,
-	"TERM": true, "EDITOR": true, "VISUAL": true,
+// withheldSecrets are the secrets an elevated command would read from its
+// environment (bootstrap's and provision's scripted answers). They are not
+// kept, and elevate names them back so the operator knows to use .env, the
+// prompt or a root shell instead.
+var withheldSecrets = map[string]bool{
+	"AWS_ACCESS_KEY_ID": true, "AWS_SECRET_ACCESS_KEY": true, "AUTH_CLIENT_SECRET": true,
+	"EXPLORER_SESSION_SECRET": true, "EXPLORER_PROVISION_PASSPHRASE": true,
 }
 
 // elevate re-executes the current command through sudo when not root.
@@ -231,45 +271,73 @@ func elevate(verb string, args []string) (code int, done bool) {
 		fmt.Fprintf(os.Stderr, "error: `explorer %s` needs root; run it as root (sudo is not installed)\n", verb)
 		return 1, true
 	}
-	argv := sudoArgv(self, verb, args, os.Environ())
-	if err := syscall.Exec(sudo, argv, os.Environ()); err != nil { //nolint:gosec // G204: fixed system commands with installer-built arguments.
+	environ := os.Environ()
+	argv, withheld := sudoArgv(self, verb, args, environ)
+	if len(withheld) > 0 {
+		fmt.Fprintf(os.Stderr, "note: not passing %s through sudo, which would write the value to the system log; "+
+			"the command reads secrets from the app's .env (explorer env edit) or asks for them. "+
+			"To script one, or a URL with a password in it, run the command from a root shell.\n", strings.Join(withheld, ", "))
+		environ = withoutNames(environ, withheld)
+	}
+	if err := syscall.Exec(sudo, argv, environ); err != nil { //nolint:gosec // G204: fixed system commands with installer-built arguments.
 		fmt.Fprintln(os.Stderr, "error: sudo:", err)
 		return 1, true
 	}
 	return 0, true
 }
 
-// sudoArgv is the command line elevate execs. The variables to keep are
+// sudoArgv is the command line elevate execs, and the variables it
+// withheld that the operator should hear about. The variables to keep are
 // only named, with --preserve-env, and sudo carries their values over from
-// this process's environment: a value (an AWS secret key, the session
-// secret, the auth client secret) never appears on the command line, which
-// any local user can read in /proc/<pid>/cmdline and which sudo logs. A
-// name that could not be listed safely (one holding a comma) is not kept.
-func sudoArgv(self, verb string, args, environ []string) []string {
+// this process's environment, so no value appears on the command line,
+// which any local user can read in /proc/<pid>/cmdline. sudo does log every
+// preserved variable with its value (ENV=NAME=value in the sudo log, the
+// journal and /var/log/secure), so only the exact non-secret names in
+// passthroughNames are kept, and even one of those is withheld when its
+// value is a URL carrying a user or password. A secret (an AWS key, the
+// session secret, the auth client secret, the provision passphrase) is
+// never kept: the elevated command reads it from the root-owned .env it
+// manages, or prompts for it.
+func sudoArgv(self, verb string, args, environ []string) (argv, withheld []string) {
 	var keep []string
 	for _, kv := range environ {
-		name, _, _ := strings.Cut(kv, "=")
-		if envNameRE.MatchString(name) && (passthroughNames[name] || hasAnyPrefix(name, passthroughPrefixes)) {
+		name, value, _ := strings.Cut(kv, "=")
+		switch {
+		case withheldSecrets[name], passthroughNames[name] && hasURLCredentials(value):
+			withheld = append(withheld, name)
+		case passthroughNames[name]:
 			keep = append(keep, name)
 		}
 	}
-	argv := []string{"sudo"}
+	argv = []string{"sudo"}
 	if len(keep) > 0 {
 		argv = append(argv, "--preserve-env="+strings.Join(keep, ","))
 	}
 	argv = append(argv, "--", self, verb)
-	return append(argv, args...)
+	return append(argv, args...), withheld
 }
 
-var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+// hasURLCredentials reports whether value is a URL with a user or password
+// in it (https://user:secret@host/), which sudo would log in full.
+func hasURLCredentials(value string) bool {
+	if !strings.Contains(value, "@") || !strings.Contains(value, "://") {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(value))
+	return err != nil || u.User != nil
+}
 
-func hasAnyPrefix(s string, prefixes []string) bool {
-	for _, p := range prefixes {
-		if strings.HasPrefix(s, p) {
-			return true
+// withoutNames is environ less the variables named, so sudo itself never
+// holds a withheld secret (a sudoers env_keep cannot carry it over either).
+func withoutNames(environ, names []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.Contains(names, name) {
+			out = append(out, kv)
 		}
 	}
-	return false
+	return out
 }
 
 // ui prints the installer's status lines in the shell tooling's style.
