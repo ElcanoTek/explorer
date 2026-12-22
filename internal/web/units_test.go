@@ -208,3 +208,43 @@ func TestRequestURLTrustsProtoOnlyFromLoopback(t *testing.T) {
 		t.Errorf("remote client: %q", got)
 	}
 }
+
+func TestWantsJSONError(t *testing.T) {
+	cases := []struct {
+		name   string
+		xhr    string
+		accept string
+		want   bool
+	}{
+		{"plain navigation", "", "", false},
+		{"browser html accept", "", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", false},
+		{"wildcard accept", "", "*/*", false},
+		{"xhr header", "XMLHttpRequest", "", true},
+		{"xhr case-insensitive with html accept", "xmlhttprequest", "text/html, */*", true},
+		{"non-xhr requested-with", "fetch", "text/html", false},
+		{"json accept", "", "application/json", true},
+		{"json accept with fallback", "", "application/json, text/plain, */*", true},
+		{"json accept with params", "", "application/json; charset=utf-8", true},
+		{"json preferred over html", "", "application/json, text/html;q=0.5", true},
+		{"html excluded json allowed", "", "text/html;q=0, application/json", true},
+		{"html tied with json", "", "text/html, application/json", false},
+		{"html preferred over json", "", "text/html, application/json;q=0.5", false},
+		{"json explicitly rejected", "", "application/json;q=0", false},
+		{"invalid quality ignored", "", "application/json;q=bogus", false},
+		{"NaN quality ignored", "", "application/json;q=NaN", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/email?s3_key=emails%2Fx", nil)
+			if tc.xhr != "" {
+				r.Header.Set("X-Requested-With", tc.xhr)
+			}
+			if tc.accept != "" {
+				r.Header.Set("Accept", tc.accept)
+			}
+			if got := wantsJSONError(r); got != tc.want {
+				t.Errorf("wantsJSONError(xhr=%q, accept=%q) = %v, want %v", tc.xhr, tc.accept, got, tc.want)
+			}
+		})
+	}
+}

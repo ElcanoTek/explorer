@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -224,4 +225,60 @@ func (p *centralProvider) clearCookie() *http.Cookie {
 		Name: p.cookieName, Value: "", Path: "/", Secure: p.secure, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: -1,
 	}
+}
+
+// wantsJSONError reports whether the caller expects a JSON error rather than
+// a browser redirect when unauthenticated: either an XHR/fetch request marked
+// with X-Requested-With: XMLHttpRequest, or a request whose Accept header
+// prefers application/json over text/html.
+func wantsJSONError(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "XMLHttpRequest") {
+		return true
+	}
+	return acceptsJSON(r.Header.Get("Accept"))
+}
+
+// acceptsJSON reports whether an HTTP Accept header explicitly lists
+// application/json with a non-zero quality higher than text/html. Wildcards
+// (*/*) do not count as asking for JSON.
+func acceptsJSON(accept string) bool {
+	if accept == "" {
+		return false
+	}
+	jsonQ, htmlQ := -1.0, -1.0
+	for _, part := range strings.Split(accept, ",") {
+		media, params, _ := strings.Cut(part, ";")
+		switch strings.ToLower(strings.TrimSpace(media)) {
+		case "application/json":
+			jsonQ = max(jsonQ, parseAcceptQuality(params))
+		case "text/html":
+			htmlQ = max(htmlQ, parseAcceptQuality(params))
+		}
+	}
+	return jsonQ > 0 && jsonQ > htmlQ
+}
+
+func parseAcceptQuality(params string) float64 {
+	for _, param := range strings.Split(params, ";") {
+		k, v, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+			continue
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || !(q >= 0 && q <= 1) {
+			return 0
+		}
+		return q
+	}
+	return 1
+}
+
+// unauthenticatedJSON answers 401 JSON for unauthenticated XHR/JSON requests
+// to protected UI routes so fetch() callers can distinguish an expired session
+// from a server or network error without following an HTML login redirect.
+func unauthenticatedJSON(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, map[string]string{
+		"error":     "session expired",
+		"login_url": "/auth/login",
+	})
 }

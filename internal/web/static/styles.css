@@ -256,6 +256,17 @@ input.custom-datepicker[readonly] {
   font-weight: var(--font-weight-bold);
 }
 
+.session-expired {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.session-expired__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
 @keyframes loading-slide {
   from {
     transform: translateX(-120%);

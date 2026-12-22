@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1110,5 +1111,108 @@ func TestLandmarksAndResultRoles(t *testing.T) {
 	}
 	if !strings.Contains(body, `<button type="button" class="inbox-row" data-open-url="/email?s3_key=`) {
 		t.Error("result row markup changed")
+	}
+}
+
+// An expired session during an XHR email preview must answer 401 JSON rather
+// than a 303 login redirect, in both authentication modes, so inbox.js can
+// show a clear "Your session has expired" prompt instead of a generic load
+// error. Normal browser navigations keep redirecting to sign-in.
+func TestUnauthenticatedXHRReturns401JSON(t *testing.T) {
+	assert401JSON := func(t *testing.T, resp response) {
+		t.Helper()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401 (location=%q body=%q)", resp.StatusCode, resp.Header.Get("Location"), resp.body)
+		}
+		if loc := resp.Header.Get("Location"); loc != "" {
+			t.Errorf("unexpected Location header %q on 401", loc)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Errorf("Cache-Control = %q, want no-store", cc)
+		}
+		if csp := resp.Header.Get("Content-Security-Policy"); csp != cspNonPage {
+			t.Errorf("CSP = %q, want %q", csp, cspNonPage)
+		}
+		var payload map[string]string
+		if err := json.Unmarshal([]byte(resp.body), &payload); err != nil {
+			t.Fatalf("invalid JSON %q: %v", resp.body, err)
+		}
+		if payload["error"] != "session expired" || payload["login_url"] != "/auth/login" {
+			t.Errorf("payload = %v, want error=session expired login_url=/auth/login", payload)
+		}
+	}
+
+	for _, mode := range []string{"elcano", "central"} {
+		t.Run(mode, func(t *testing.T) {
+			var e *testEnv
+			if mode == "central" {
+				e = centralEnv(t)
+			} else {
+				e = newEnv(t, map[string]string{"EXPLORER_AUTH_MODE": "elcano"})
+			}
+			key, at := todayKey("msg1")
+			e.store.put(key, sampleMessage, at)
+			emailPath := "/email?s3_key=" + url.QueryEscape(key)
+
+			for _, path := range []string{emailPath, "/", "/outbox"} {
+				assert401JSON(t, e.getWithHeaders(path, map[string]string{"X-Requested-With": "XMLHttpRequest"}))
+			}
+			assert401JSON(t, e.getWithHeaders(emailPath, map[string]string{"Accept": "application/json"}))
+
+			// Normal browser navigation still redirects to sign-in.
+			nav := e.getWithHeaders(emailPath, map[string]string{
+				"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			})
+			if nav.StatusCode != http.StatusSeeOther || nav.Header.Get("Location") == "" {
+				t.Fatalf("browser nav = %d location %q, want 303 redirect", nav.StatusCode, nav.Header.Get("Location"))
+			}
+
+			// While signed in, XHR receives the email HTML (200) and missing keys stay 404.
+			if mode == "central" {
+				e.completeLogin("/")
+			} else {
+				e.setCookie("elcano_auth", mintElcano(e.priv, "alice@example.com", time.Now().Add(time.Hour)))
+			}
+			okResp := e.getWithHeaders(emailPath, map[string]string{"X-Requested-With": "XMLHttpRequest"})
+			if okResp.StatusCode != http.StatusOK || !strings.Contains(okResp.body, "Northwind daily totals") {
+				t.Fatalf("signed-in XHR = %d:\n%s", okResp.StatusCode, okResp.body)
+			}
+			missing := e.getWithHeaders("/email?s3_key=emails%2Fmissing", map[string]string{"X-Requested-With": "XMLHttpRequest"})
+			if missing.StatusCode != http.StatusNotFound {
+				t.Fatalf("signed-in missing email XHR = %d, want 404", missing.StatusCode)
+			}
+
+			// Once the session expires or is revoked, the next XHR gets 401 JSON.
+			if mode == "central" {
+				tok := e.logoutToken("account-123", "evt-xhr-1")
+				if r := e.post("/auth/backchannel-logout", url.Values{"logout_token": {tok}}); r.StatusCode != http.StatusNoContent {
+					t.Fatalf("backchannel logout: %d", r.StatusCode)
+				}
+			} else {
+				e.setCookie("elcano_auth", mintElcano(e.priv, "alice@example.com", time.Now().Add(-time.Minute)))
+			}
+			assert401JSON(t, e.getWithHeaders(emailPath, map[string]string{"X-Requested-With": "XMLHttpRequest"}))
+		})
+	}
+}
+
+func TestInboxSessionExpiredMarkupContract(t *testing.T) {
+	js, err := staticFS.ReadFile("static/js/inbox.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Your session has expired",
+		"Sign in again",
+		"alert alert--warning",
+		"btn btn-primary",
+		`setAttribute("role", "alert")`,
+	} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("inbox.js lacks %q", want)
+		}
 	}
 }

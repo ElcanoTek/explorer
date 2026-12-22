@@ -279,6 +279,10 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), ctxIdentity, id))
 		}
 		if !publicPaths[path] && id == nil {
+			if wantsJSONError(r) {
+				unauthenticatedJSON(w)
+				return
+			}
 			s.auth.unauthenticated(w, r)
 			return
 		}
