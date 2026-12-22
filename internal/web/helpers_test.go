@@ -245,6 +245,24 @@ func (e *testEnv) do(method, path string, form url.Values) response {
 
 func (e *testEnv) get(path string) response { return e.do(http.MethodGet, path, nil) }
 
+func (e *testEnv) getWithHeaders(path string, headers map[string]string) response {
+	e.t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, e.ts.URL+path, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.browser.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return response{resp, string(b)}
+}
+
 func (e *testEnv) post(path string, form url.Values) response {
 	if form == nil {
 		form = url.Values{}

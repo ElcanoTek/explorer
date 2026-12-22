@@ -2,6 +2,111 @@
 // Copyright (c) 2026 ElcanoTek, Inc.
 
 (function () {
+  "use strict";
+
+  const DEFAULT_LOGIN_URL = "/auth/login";
+  const AUTH_REDIRECT_PATHS = ["/auth/login", "/login", "/signed-out"];
+  const SKIP_RETURN_PATHS = ["/auth/login", "/login", "/auth/callback", "/signed-out"];
+
+  const isSafeLocalPath = (raw) => {
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) {
+      return false;
+    }
+    if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+      return false;
+    }
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code < 32 || code === 127) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const matchesPathPrefix = (pathname, prefixes) =>
+    prefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+
+  const buildSignInUrl = (loginUrl, returnPath) => {
+    const base = isSafeLocalPath(loginUrl) ? loginUrl : DEFAULT_LOGIN_URL;
+    let parsedBase;
+    try {
+      parsedBase = new URL(base, "http://localhost");
+    } catch (_error) {
+      parsedBase = new URL(DEFAULT_LOGIN_URL, "http://localhost");
+    }
+    if (parsedBase.origin !== "http://localhost") {
+      parsedBase = new URL(DEFAULT_LOGIN_URL, "http://localhost");
+    }
+    if (!parsedBase.searchParams.has("next") && isSafeLocalPath(returnPath) && returnPath !== "/") {
+      try {
+        const parsedReturn = new URL(returnPath, "http://localhost");
+        if (parsedReturn.origin === "http://localhost" && !matchesPathPrefix(parsedReturn.pathname, SKIP_RETURN_PATHS)) {
+          parsedBase.searchParams.set("next", returnPath);
+        }
+      } catch (_error) {
+        // Ignore unparseable return path and keep base login URL.
+      }
+    }
+    return `${parsedBase.pathname}${parsedBase.search}`;
+  };
+
+  const isLoginRedirect = (response, currentOrigin) => {
+    if (!response || !response.redirected || !response.url || response.status >= 400) {
+      return false;
+    }
+    try {
+      const target = new URL(response.url, currentOrigin || "http://localhost");
+      if (currentOrigin && target.origin !== currentOrigin) {
+        return true;
+      }
+      return matchesPathPrefix(target.pathname, AUTH_REDIRECT_PATHS);
+    } catch (_error) {
+      return false;
+    }
+  };
+
+  const classifyDetailResponse = async (response, currentOrigin) => {
+    if (!response) {
+      return { status: "error", httpStatus: 0 };
+    }
+    if (response.status === 401) {
+      let loginUrl = DEFAULT_LOGIN_URL;
+      if (typeof response.json === "function") {
+        try {
+          const payload = await response.json();
+          if (payload && typeof payload.login_url === "string" && isSafeLocalPath(payload.login_url)) {
+            loginUrl = payload.login_url;
+          }
+        } catch (_error) {
+          // Non-JSON 401 body: fall back to the default local login path.
+        }
+      }
+      return { status: "session-expired", loginUrl };
+    }
+    if (!response.ok) {
+      return { status: "error", httpStatus: response.status };
+    }
+    if (isLoginRedirect(response, currentOrigin)) {
+      return { status: "session-expired", loginUrl: DEFAULT_LOGIN_URL };
+    }
+    const html = typeof response.text === "function" ? await response.text() : "";
+    return { status: "ok", html };
+  };
+
+  const exported = {
+    isSafeLocalPath,
+    buildSignInUrl,
+    isLoginRedirect,
+    classifyDetailResponse,
+  };
+  if (typeof module === "object" && module.exports) {
+    module.exports = exported;
+  }
+  if (typeof document === "undefined") {
+    return;
+  }
+
   const form = document.getElementById("search-form");
   const submitButton = document.getElementById("search-submit");
   const warning = document.getElementById("search-warning");
@@ -26,6 +131,7 @@
   const datePicker = window.ExplorerDatePicker;
   const dateRanges = window.ExplorerDateRanges;
   let activeRow = null;
+  let detailRequestId = 0;
 
   const setupNumberInputs = () => {
     document.querySelectorAll("[data-number-input]").forEach((wrapper) => {
@@ -311,6 +417,7 @@
     if (!detailPanel || !inboxShell) {
       return;
     }
+    detailRequestId += 1;
     detailPanel.hidden = true;
     inboxShell.classList.remove("is-panel-open");
     if (activeRow) {
@@ -344,6 +451,55 @@
     return page.innerHTML;
   };
 
+  const renderSessionExpired = (container, signInUrl) => {
+    const card = document.createElement("section");
+    card.className = "card session-expired";
+    card.setAttribute("aria-labelledby", "session-expired-heading");
+
+    const alert = document.createElement("div");
+    alert.className = "alert alert--warning";
+    alert.setAttribute("role", "alert");
+
+    const title = document.createElement("p");
+    title.id = "session-expired-heading";
+    title.className = "alert__title";
+    title.textContent = "Your session has expired";
+
+    const description = document.createElement("p");
+    description.className = "alert__description";
+    description.textContent = "Sign in again to view this email and continue using Explorer.";
+
+    alert.appendChild(title);
+    alert.appendChild(description);
+
+    const actions = document.createElement("div");
+    actions.className = "session-expired__actions";
+
+    const link = document.createElement("a");
+    link.className = "btn btn-primary";
+    link.setAttribute("href", signInUrl);
+    link.textContent = "Sign in again";
+
+    actions.appendChild(link);
+    card.appendChild(alert);
+    card.appendChild(actions);
+
+    container.replaceChildren(card);
+  };
+
+  const renderDetailError = (container) => {
+    const card = document.createElement("section");
+    card.className = "card";
+
+    const alert = document.createElement("div");
+    alert.className = "alert alert--destructive";
+    alert.setAttribute("role", "alert");
+    alert.textContent = "Could not load this email. Please try again.";
+
+    card.appendChild(alert);
+    container.replaceChildren(card);
+  };
+
   const openDetailPanel = async (row) => {
     if (!(row instanceof HTMLElement) || !detailPanel || !detailPanelBody || !inboxShell) {
       return;
@@ -352,6 +508,8 @@
     if (!openUrl) {
       return;
     }
+    detailRequestId += 1;
+    const requestId = detailRequestId;
     setActiveRow(row);
     detailPanel.hidden = false;
     inboxShell.classList.add("is-panel-open");
@@ -364,20 +522,33 @@
           "X-Requested-With": "XMLHttpRequest",
         },
       });
-      if (!response.ok) {
-        throw new Error(`Request failed: ${response.status}`);
+      const result = await classifyDetailResponse(response, window.location.origin);
+      if (requestId !== detailRequestId) {
+        return;
       }
-      const html = await response.text();
-      const detailHtml = extractDetailHtml(html);
+      if (result.status === "session-expired") {
+        const returnPath = `${window.location.pathname}${window.location.search}`;
+        renderSessionExpired(detailPanelBody, buildSignInUrl(result.loginUrl, returnPath));
+        return;
+      }
+      if (result.status !== "ok") {
+        renderDetailError(detailPanelBody);
+        return;
+      }
+      const detailHtml = extractDetailHtml(result.html);
       if (!detailHtml) {
-        throw new Error("No email content found");
+        renderDetailError(detailPanelBody);
+        return;
       }
       detailPanelBody.innerHTML = detailHtml;
       formatDetailPanelDates(detailPanelBody);
       syncDetailDateWithRow(row, detailPanelBody);
       normalizeDetailPanelLinks(detailPanelBody);
     } catch (_error) {
-      detailPanelBody.innerHTML = '<section class="card"><div class="alert alert--destructive" role="alert">Could not load this email. Please try again.</div></section>';
+      if (requestId !== detailRequestId) {
+        return;
+      }
+      renderDetailError(detailPanelBody);
     }
   };
 
