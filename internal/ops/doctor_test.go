@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -60,11 +59,12 @@ func newDoctorFixture(t *testing.T, dotenvText string) *doctorFixture {
 		writeFile(t, filepath.Join(app, ".env"), dotenvText, 0o600)
 	}
 	p := Paths{
-		SrcDir: filepath.Join(base, "src"), AppDir: app, AppUser: me.Username,
+		LegacySrcDir: filepath.Join(base, "src"), AppDir: app, AppUser: me.Username,
 		StateDir: filepath.Join(base, "state"), SystemdDir: filepath.Join(base, "systemd"),
 		TmpfilesDir: filepath.Join(base, "tmpfiles"), CLITarget: filepath.Join(base, "bin", "explorer"),
 		Caddyfile: filepath.Join(base, "caddy", "Caddyfile"), Service: "explorer.service",
-		HealthURL: "http://127.0.0.1:1/health", BuildCache: filepath.Join(base, "cache"),
+		HealthURL: "http://127.0.0.1:1/health", CacheDir: filepath.Join(base, "cache"),
+		BundlesDir: filepath.Join(base, "bundles"),
 	}
 	f := newFake()
 	d := newDoctor(p, f)
@@ -76,6 +76,8 @@ func newDoctorFixture(t *testing.T, dotenvText string) *doctorFixture {
 	d.euid = func() int { return 1000 }
 	d.environ = func() map[string]string { return map[string]string{} }
 	d.selfPath = func() (string, error) { return "/nonexistent", nil }
+	d.latestRelease = func(context.Context) (Tag, error) { return Tag{}, errors.New("offline") }
+	d.goRoot = filepath.Join(base, "usr-local-go")
 	return &doctorFixture{d: d, f: f, app: app}
 }
 
@@ -417,95 +419,111 @@ func TestDoctorJSONOnBareBox(t *testing.T) {
 	}
 }
 
-// ── branch checks against real git repositories ────────────────────────
-
-func gitT(t *testing.T, dir string, args ...string) string {
+// asTestUser makes the ownership checks accept files the test user owns.
+func asTestUser(t *testing.T) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"}, args...)...)
-	out, err := cmd.CombinedOutput()
+	old := trustedUID
+	trustedUID = uint32(os.Getuid())
+	t.Cleanup(func() { trustedUID = old })
+}
+
+func mustTag(t *testing.T, s string) Tag {
+	t.Helper()
+	tag, err := ParseTag(s)
 	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
+		t.Fatal(err)
 	}
-	return strings.TrimSpace(string(out))
+	return tag
 }
 
-// cloneBehindOrigin makes origin (bare), seed (pushes to it) and clone.
-func cloneBehindOrigin(t *testing.T) (base, seed, clone string) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	base = t.TempDir()
-	origin := filepath.Join(base, "origin.git")
-	seed = filepath.Join(base, "seed")
-	clone = filepath.Join(base, "clone")
-	gitT(t, base, "init", "-q", "--bare", "-b", "main", origin)
-	gitT(t, base, "init", "-q", "-b", "main", seed)
-	writeFile(t, filepath.Join(seed, "file.txt"), "one\n", 0o644)
-	gitT(t, seed, "add", ".")
-	gitT(t, seed, "commit", "-qm", "one")
-	gitT(t, seed, "remote", "add", "origin", origin)
-	gitT(t, seed, "push", "-q", "origin", "main")
-	gitT(t, base, "clone", "-q", origin, clone)
-	return base, seed, clone
-}
-
-func branchCheck(t *testing.T, clone string) Check {
-	t.Helper()
+// A box holds the signed binary and nothing to build with.
+func TestDoctorBinaryOnly(t *testing.T) {
 	fx := newDoctorFixture(t, healthyDotenv())
-	fx.d.p.SrcDir = clone
-	fx.f.real["git"] = true
-	return fx.run(t)["branch"]
+	fx.f.tools["systemctl"] = true
+	checks := fx.run(t)
+	if c := checks["binary-only"]; c.Status != "ok" {
+		t.Fatalf("clean box: %+v", c)
+	}
+	for _, gone := range []string{"git", "go", "checkout", "branch"} {
+		if c, ok := checks[gone]; ok {
+			t.Errorf("doctor still checks %s: %+v", gone, c)
+		}
+	}
+	if fx.f.called("git") {
+		t.Fatalf("doctor ran git: %v", fx.f.calls)
+	}
+
+	src := fx.d.p.LegacySrcDir
+	clients := filepath.Join(src, "provision", "clients")
+	if err := os.MkdirAll(clients, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := fx.run(t)["binary-only"]; c.Status != "warn" || !strings.Contains(c.Detail, "sudo rm -rf "+src) || strings.Contains(c.Detail, "bundles") {
+		t.Fatalf("leftover checkout: %+v", c)
+	}
+	// The checkout is where bundles used to be kept: never advise deleting
+	// them unread.
+	writeFile(t, filepath.Join(clients, "acme.env.enc"), "x", 0o600)
+	c := fx.run(t)["binary-only"]
+	move, remove := strings.Index(c.Detail, "sudo mv "), strings.Index(c.Detail, "sudo rm -rf "+src)
+	if move < 0 || remove < move || !strings.Contains(c.Detail, fx.d.p.BundlesDir) {
+		t.Fatalf("leftover checkout with bundles: %+v", c)
+	}
+	_ = os.RemoveAll(src)
+
+	mod := filepath.Join(fx.d.p.CacheDir, "mod")
+	if err := os.MkdirAll(mod, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := fx.run(t)["binary-only"]; c.Status != "warn" || !strings.Contains(c.Detail, "sudo rm -rf "+mod) {
+		t.Fatalf("leftover build cache: %+v", c)
+	}
+	_ = os.RemoveAll(mod)
+
+	for _, tool := range []string{"go", "node"} {
+		fx.f.tools[tool] = true
+		if c := fx.run(t)["binary-only"]; c.Status != "warn" || !strings.Contains(c.Detail, "sudo dnf remove") {
+			t.Fatalf("%s installed: %+v", tool, c)
+		}
+		delete(fx.f.tools, tool)
+	}
+	// A Go tarball that is not on root's PATH still counts.
+	if err := os.MkdirAll(fx.d.goRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := fx.run(t)["binary-only"]; c.Status != "warn" || !strings.Contains(c.Detail, "Go toolchain") {
+		t.Fatalf("Go tarball: %+v", c)
+	}
 }
 
-func pushSeed(t *testing.T, seed, text string) {
-	t.Helper()
-	writeFile(t, filepath.Join(seed, "file.txt"), text, 0o644)
-	gitT(t, seed, "commit", "-qam", text)
-	gitT(t, seed, "push", "-q", "origin", "main")
-}
-
-func TestDoctorBranch(t *testing.T) {
-	_, _, clone := cloneBehindOrigin(t)
-	if c := branchCheck(t, clone); c.Status != "ok" || c.Detail != "on main, up to date with origin" {
-		t.Fatalf("up to date: %+v", c)
+func TestDoctorRelease(t *testing.T) {
+	asTestUser(t)
+	fx := newDoctorFixture(t, healthyDotenv())
+	if err := os.MkdirAll(filepath.Join(fx.app, "bin"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-
-	_, seed, clone := cloneBehindOrigin(t)
-	before := gitT(t, clone, "rev-parse", "origin/main")
-	pushSeed(t, seed, "two\n")
-	if c := branchCheck(t, clone); c.Status != "warn" || c.Detail != "checkout is behind origin/main — run explorer update" {
-		t.Fatalf("stale ref: %+v", c)
+	writeFile(t, fx.d.p.BinPath(), "binary", 0o755)
+	writeFile(t, fx.d.p.RevisionFile(), revNew+"\n", 0o644)
+	if c := fx.run(t)["release"]; c.Status != "warn" || !strings.Contains(c.Detail, "not recorded as a signed release") {
+		t.Fatalf("no record: %+v", c)
 	}
-	if gitT(t, clone, "rev-parse", "origin/main") != before || exists(filepath.Join(clone, ".git", "FETCH_HEAD")) {
-		t.Fatal("doctor fetched: the read-only check mutated the checkout")
+	if err := writeInstalledRelease(fx.d.p, mustTag(t, "v2026.12.24.1"), revNew); err != nil {
+		t.Fatal(err)
 	}
-	gitT(t, clone, "fetch", "-q", "origin", "main")
-	if c := branchCheck(t, clone); c.Detail != "checkout is 1 commit(s) behind origin/main — run explorer update" {
-		t.Fatalf("exact count: %+v", c)
+	if c := fx.run(t)["release"]; c.Status != "warn" || !strings.Contains(c.Detail, "could not ask GitHub") {
+		t.Fatalf("offline: %+v", c)
 	}
-
-	_, _, clone = cloneBehindOrigin(t)
-	writeFile(t, filepath.Join(clone, "local.txt"), "x", 0o644)
-	gitT(t, clone, "add", ".")
-	gitT(t, clone, "-c", "user.email=t@example.com", "commit", "-qm", "local")
-	if c := branchCheck(t, clone); c.Status != "warn" || !strings.Contains(c.Detail, "1 local commit(s) not on origin/main") {
-		t.Fatalf("ahead: %+v", c)
+	latest := "v2026.12.24.1"
+	fx.d.latestRelease = func(context.Context) (Tag, error) { return mustTag(t, latest), nil }
+	if c := fx.run(t)["release"]; c.Status != "ok" {
+		t.Fatalf("current: %+v", c)
 	}
-
-	_, seed, clone = cloneBehindOrigin(t)
-	writeFile(t, filepath.Join(clone, "local.txt"), "x", 0o644)
-	gitT(t, clone, "add", ".")
-	gitT(t, clone, "commit", "-qm", "local")
-	pushSeed(t, seed, "two\n")
-	gitT(t, clone, "fetch", "-q", "origin", "main")
-	if c := branchCheck(t, clone); c.Detail != "checkout and origin/main have diverged — investigate before update" {
-		t.Fatalf("diverged: %+v", c)
+	latest = "v2026.12.24.2"
+	if c := fx.run(t)["release"]; c.Status != "warn" || !strings.Contains(c.Detail, "behind v2026.12.24.2 — run explorer update") {
+		t.Fatalf("behind: %+v", c)
 	}
-
-	base, _, clone := cloneBehindOrigin(t)
-	gitT(t, clone, "remote", "set-url", "origin", filepath.Join(base, "gone.git"))
-	if c := branchCheck(t, clone); c.Status != "warn" || !strings.Contains(c.Detail, "could not reach origin") {
-		t.Fatalf("unreachable: %+v", c)
+	writeFile(t, fx.d.p.BinPath(), "something else", 0o755)
+	if c := fx.run(t)["release"]; c.Status != "fail" || !strings.Contains(c.Detail, "explorer rebuild") {
+		t.Fatalf("replaced binary: %+v", c)
 	}
 }

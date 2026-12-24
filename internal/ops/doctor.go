@@ -52,6 +52,9 @@ type doctor struct {
 	environ    func() map[string]string
 	selfPath   func() (string, error)
 	selfRev    string
+	// latestRelease asks GitHub for the newest published release.
+	latestRelease func(ctx context.Context) (Tag, error)
+	goRoot        string // where a Go tarball installs, often not on PATH
 
 	checks []Check
 }
@@ -121,6 +124,12 @@ func newDoctor(p Paths, r Runner) *doctor {
 		environ:  dotenv.Environ,
 		selfPath: os.Executable,
 		selfRev:  version.Revision(),
+		latestRelease: func(ctx context.Context) (Tag, error) {
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return NewDownloader().LatestTag(ctx)
+		},
+		goRoot: "/usr/local/go",
 	}
 }
 
@@ -164,29 +173,20 @@ func readOSRelease(path string) (map[string]string, error) {
 // Diagnose runs every check.
 func (d *doctor) Diagnose(ctx context.Context) []Check {
 	d.checks = nil
-	tools := []string{"git", "systemctl"}
-	if fromSourceEnv(d.environ()) {
-		tools = []string{"git", "go", "systemctl"}
-	}
-	for _, tool := range tools {
-		remedy := "Run bootstrap to install " + tool
-		if tool == "go" {
-			remedy = "the Go toolchain is missing, so explorer update --from-source cannot build — run: dnf install -y golang"
-		}
-		d.add(tool, d.has(tool), "installed", remedy, false)
-	}
-	d.checkBinary(ctx)
+	d.add("systemctl", d.has("systemctl"), "installed", "systemctl not found — Explorer runs as a systemd service", false)
+	d.checkBinary()
+	d.checkRelease(ctx)
 	merged, dotenvOK := d.checkEnvFiles()
 	d.checkConfiguration(merged, dotenvOK)
 	d.checkService(ctx)
 	d.checkCaddy(ctx)
 	d.checkInstalledFiles()
 	d.checkHost(ctx)
-	d.checkCheckout(ctx)
+	d.checkBinaryOnly()
 	return d.checks
 }
 
-func (d *doctor) checkBinary(ctx context.Context) {
+func (d *doctor) checkBinary() {
 	bin := d.p.BinPath()
 	fi, err := os.Lstat(bin)
 	switch {
@@ -200,10 +200,6 @@ func (d *doctor) checkBinary(ctx context.Context) {
 
 	marker, _ := os.ReadFile(d.p.RevisionFile())
 	installed := strings.TrimSpace(string(marker))
-	head := ""
-	if res := d.run(ctx, d.gitCmd("rev-parse", "HEAD")); res.Code == 0 {
-		head = strings.TrimSpace(res.Stdout)
-	}
 	self, _ := d.selfPath()
 	isInstalled := self != "" && sameFile(self, bin)
 	switch {
@@ -211,10 +207,31 @@ func (d *doctor) checkBinary(ctx context.Context) {
 		d.add("revision", false, "", d.p.RevisionFile()+" missing — run explorer rebuild", false)
 	case isInstalled && d.selfRev != installed:
 		d.add("revision", false, "", fmt.Sprintf("the installed binary reports %s but the marker says %s — run explorer rebuild", short(d.selfRev), short(installed)), false)
-	case head != "" && head != installed:
-		d.add("revision", false, "", fmt.Sprintf("installed %s but the checkout is at %s — run explorer rebuild", short(installed), short(head)), true)
 	default:
 		d.add("revision", true, "installed "+short(installed), "", false)
+	}
+}
+
+// checkRelease compares the installed binary with the signed release it is
+// recorded as, and that release with the newest one published on GitHub.
+func (d *doctor) checkRelease(ctx context.Context) {
+	rec := readInstalledRelease(d.p)
+	if rec == nil {
+		d.add("release", false, "", "the installed binary is not recorded as a signed release — run explorer update", true)
+		return
+	}
+	if !releaseBinaryMatches(d.p, rec) {
+		d.add("release", false, "", fmt.Sprintf("%s is not the signed %s binary — run explorer rebuild", d.p.BinPath(), rec.tag), false)
+		return
+	}
+	latest, err := d.latestRelease(ctx)
+	switch {
+	case err != nil:
+		d.add("release", false, "", fmt.Sprintf("on signed release %s; could not ask GitHub for the latest one: %v", rec.tag, err), true)
+	case rec.tag.Compare(latest) < 0:
+		d.add("release", false, "", fmt.Sprintf("on signed release %s, behind %s — run explorer update", rec.tag, latest), true)
+	default:
+		d.add("release", true, "on signed release "+rec.tag.String()+", the latest", "", false)
 	}
 }
 
@@ -236,7 +253,7 @@ func (d *doctor) checkEnvFiles() (map[string]string, bool) {
 		fi, err := os.Lstat(f.path)
 		if err != nil {
 			if f.path == d.p.EnvFile() {
-				d.add(f.check, false, "", f.path+" missing — run bootstrap.sh", false)
+				d.add(f.check, false, "", f.path+" missing — run: explorer bootstrap", false)
 			}
 			continue
 		}
@@ -537,25 +554,25 @@ func (d *doctor) checkInstalledFiles() {
 	} {
 		switch {
 		case !exists(f.path):
-			d.add(f.name, false, "", filepath.Base(f.path)+" missing ("+f.path+") — rerun bootstrap.sh", false)
+			d.add(f.name, false, "", filepath.Base(f.path)+" missing ("+f.path+") — run explorer rebuild", false)
 		default:
-			d.add(f.name, fileEquals(f.path, f.want), filepath.Base(f.path)+" matches this release", filepath.Base(f.path)+" drifted from this release — run explorer update", false)
+			d.add(f.name, fileEquals(f.path, f.want), filepath.Base(f.path)+" matches this release", filepath.Base(f.path)+" drifted from this release — run explorer rebuild", false)
 		}
 	}
 	// The CLI is how operators restart, update and grant access: missing is
 	// a fault, not a skip.
 	if !exists(d.p.CLITarget) || !exists(d.p.BinPath()) {
-		d.add("operator-cli", false, "", "operator CLI missing ("+d.p.CLITarget+" or "+d.p.BinPath()+") — rerun bootstrap.sh or explorer update", false)
+		d.add("operator-cli", false, "", "operator CLI missing ("+d.p.CLITarget+" or "+d.p.BinPath()+") — run: sudo "+d.p.BinPath()+" rebuild, or rerun install.sh", false)
 	} else {
 		d.add("operator-cli", sameContent(d.p.CLITarget, d.p.BinPath()), d.p.CLITarget+" matches "+d.p.BinPath(),
-			"operator CLI drifted from the installed binary — run explorer update", false)
+			"operator CLI drifted from the installed binary — run: sudo "+d.p.BinPath()+" rebuild", false)
 	}
 	free, err := d.diskFree(d.p.AppDir)
 	if err != nil {
 		d.add("disk", false, "", "Application directory is missing or inaccessible", false)
 	} else {
 		d.add("disk", free >= 1<<30, fmt.Sprintf("%.1f GiB available", float64(free)/(1<<30)),
-			"Less than 1 GiB free; updates need room to build (Go caches live in "+d.p.BuildCache+")", false)
+			"Less than 1 GiB free; updates need room for the new and previous releases (cached in "+d.p.ReleaseCacheDir()+")", false)
 	}
 }
 
@@ -688,143 +705,37 @@ func (d *doctor) checkReboot(ctx context.Context) {
 	}
 }
 
-func (d *doctor) gitCmd(args ...string) Cmd {
-	return Cmd{Name: "git", Args: append([]string{"-c", "safe.directory=" + d.p.SrcDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", d.p.SrcDir}, args...),
-		Env: append(os.Environ(), "GIT_TERMINAL_PROMPT=0")}
-}
-
-func (d *doctor) git(ctx context.Context, args ...string) (int, string) {
-	c := d.gitCmd(args...)
-	c.Timeout = 10 * time.Second
-	res := d.run(ctx, c)
-	return res.Code, strings.TrimSpace(res.Stdout)
-}
-
-func (d *doctor) detachedReleaseTag(ctx context.Context, branch string) (Tag, bool) {
-	if branch != "HEAD" {
-		return Tag{}, false
+// checkBinaryOnly verifies the box holds nothing to build Explorer with: no
+// source checkout, no Go or Node, no Go build cache. Releases are built and
+// signed by CI, so anything of the kind is a leftover of an older install.
+func (d *doctor) checkBinaryOnly() {
+	var found []string
+	if src := d.p.LegacySrcDir; exists(src) {
+		msg := "leftover source checkout " + src + " is no longer used — remove it: sudo rm -rf " + src
+		// provision used to read bundles from inside the checkout, and they
+		// are not in git: deleting the tree would lose them.
+		if old := filepath.Join(src, "provision", "clients"); len(listBundles(old)) > 0 {
+			msg = "leftover source checkout " + src + " is no longer used, but it holds encrypted config bundles — move them first: " +
+				"sudo install -d -m 0700 " + d.p.BundlesDir + " && sudo mv " + filepath.Join(old, "*.env.enc") + " " + d.p.BundlesDir + "/ && sudo rm -rf " + src
+		}
+		found = append(found, msg)
 	}
-	cTag, tags := d.git(ctx, "tag", "--points-at", "HEAD")
-	if cTag != 0 || tags == "" {
-		return Tag{}, false
-	}
-	var best Tag
-	found := false
-	for _, line := range strings.Split(tags, "\n") {
-		if t, err := ParseTag(line); err == nil && (!found || t.Compare(best) > 0) {
-			best = t
-			found = true
+	var caches []string
+	for _, name := range []string{"gopath", "mod", "go-build"} {
+		if dir := filepath.Join(d.p.CacheDir, name); exists(dir) {
+			caches = append(caches, dir)
 		}
 	}
-	return best, found
-}
-
-func (d *doctor) checkReleaseCheckout(ctx context.Context, curTag Tag) bool {
-	codeRemote, remoteTags := d.git(ctx, "ls-remote", "--tags", "origin", "v*")
-	if codeRemote != 0 {
-		d.add("branch", false, "", "could not reach origin — cannot compare with upstream; check network or remote credentials", true)
-		return true
+	if len(caches) > 0 {
+		found = append(found, "leftover Go build cache — remove it: sudo rm -rf "+strings.Join(caches, " "))
 	}
-	var latestRemote Tag
-	hasRemote := false
-	for _, line := range strings.Split(remoteTags, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		ref := strings.TrimSuffix(strings.TrimPrefix(fields[1], "refs/tags/"), "^{}")
-		if t, err := ParseTag(ref); err == nil && (!hasRemote || t.Compare(latestRemote) > 0) {
-			latestRemote = t
-			hasRemote = true
-		}
+	if d.has("go") || exists(d.goRoot) {
+		found = append(found, "a Go toolchain is installed and Explorer never builds here — unless something else on this box needs it: sudo dnf remove golang (or sudo rm -rf "+d.goRoot+")")
 	}
-	if !hasRemote {
-		return false
+	if d.has("node") {
+		found = append(found, "Node is installed and Explorer does not use it — unless something else on this box needs it: sudo dnf remove nodejs")
 	}
-	if curTag.Compare(latestRemote) < 0 {
-		d.add("branch", false, "", fmt.Sprintf("checkout is on release %s, behind latest release %s — run explorer update", curTag, latestRemote), true)
-		return true
-	}
-	d.add("branch", true, fmt.Sprintf("on release %s, up to date with origin", curTag), "", false)
-	return true
-}
-
-// checkCheckout compares the checkout with the LIVE remote using ls-remote:
-// a fetch would write FETCH_HEAD and move refs, and doctor never mutates
-// what it diagnoses. Direction comes from local ancestry, so a checkout
-// that is ahead is never called behind.
-func (d *doctor) checkCheckout(ctx context.Context) {
-	if !exists(filepath.Join(d.p.SrcDir, ".git")) {
-		d.add("checkout", false, "", "no source checkout at "+d.p.SrcDir+" — explorer update will not work", true)
-		return
-	}
-	code, dirty := d.git(ctx, "status", "--porcelain")
-	d.add("checkout", code == 0 && dirty == "", "clean", "Resolve local source changes before explorer update", false)
-	code, branch := d.git(ctx, "rev-parse", "--abbrev-ref", "HEAD")
-	releaseTag, isReleaseTag := d.detachedReleaseTag(ctx, branch)
-	if code == 0 && branch != "main" && !isReleaseTag {
-		d.add("branch", false, "", fmt.Sprintf("checkout is on '%s', not main — run explorer update or: git -C %s checkout main", branch, d.p.SrcDir), true)
-		return
-	}
-	if isReleaseTag && d.checkReleaseCheckout(ctx, releaseTag) {
-		return
-	}
-	codeHead, head := d.git(ctx, "rev-parse", "HEAD")
-	codeRemote, remote := d.git(ctx, "ls-remote", "origin", "main")
-	remoteSHA := ""
-	if codeRemote == 0 && remote != "" {
-		remoteSHA = strings.Fields(remote)[0]
-	}
-	if codeHead != 0 || remoteSHA == "" {
-		d.add("branch", false, "", "could not reach origin — cannot compare with upstream; check network or remote credentials", true)
-		return
-	}
-	if head == remoteSHA {
-		detail := "on main, up to date with origin"
-		if isReleaseTag {
-			detail = "on release " + releaseTag.String() + ", up to date with origin"
-		}
-		d.add("branch", true, detail, "", false)
-		return
-	}
-	direction := ""
-	code3, localRef := d.git(ctx, "rev-parse", "origin/main")
-	if code3 == 0 && localRef != "" {
-		if localRef == head {
-			direction = "behind"
-		} else {
-			c4, _ := d.git(ctx, "merge-base", "--is-ancestor", "HEAD", "origin/main")
-			c5, _ := d.git(ctx, "merge-base", "--is-ancestor", "origin/main", "HEAD")
-			switch {
-			case c4 == 0 && c5 != 0:
-				direction = "behind"
-			case c5 == 0 && c4 != 0:
-				direction = "ahead"
-			case c4 != 0 && c5 != 0:
-				direction = "diverged"
-			}
-		}
-	}
-	switch direction {
-	case "behind":
-		detail := "checkout is behind origin/main — run explorer update"
-		if localRef == remoteSHA {
-			if _, n := d.git(ctx, "rev-list", "--count", "HEAD..origin/main"); isDigits(n) && n != "0" {
-				detail = "checkout is " + n + " commit(s) behind origin/main — run explorer update"
-			}
-		}
-		d.add("branch", false, "", detail, true)
-	case "ahead":
-		count := ""
-		if _, n := d.git(ctx, "rev-list", "--count", "origin/main..HEAD"); isDigits(n) && n != "0" {
-			count = n + " "
-		}
-		d.add("branch", false, "", "checkout has "+count+"local commit(s) not on origin/main — investigate before update", true)
-	case "diverged":
-		d.add("branch", false, "", "checkout and origin/main have diverged — investigate before update", true)
-	default:
-		d.add("branch", false, "", "checkout differs from origin/main and local ancestry is undeterminable — investigate before update", true)
-	}
+	d.add("binary-only", len(found) == 0, "no source checkout, Go or Node on this box", strings.Join(found, "; "), true)
 }
 
 // runDoctorCLI prints the report and returns 1 when any check failed (or,

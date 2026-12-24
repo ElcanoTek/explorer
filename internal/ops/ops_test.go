@@ -44,42 +44,28 @@ func rootTempDir(t *testing.T) string {
 	return dir
 }
 
-func TestRequireTrusted(t *testing.T) {
+func TestRequireTrustedPath(t *testing.T) {
 	base := rootTempDir(t)
-	src := filepath.Join(base, "src")
-	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
+	sub := filepath.Join(base, "opt", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(src, "sub", "f"), "x", 0o644)
-	if err := RequireTrusted(src); err != nil {
-		t.Fatalf("clean tree rejected: %v", err)
+	if err := RequireTrustedPath(sub); err != nil {
+		t.Fatalf("clean path rejected: %v", err)
 	}
-	if err := os.Chmod(filepath.Join(src, "sub", "f"), 0o664); err != nil {
+	opt := filepath.Dir(sub)
+	if err := os.Chmod(opt, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	if err := RequireTrusted(src); err == nil {
-		t.Fatal("group-writable file accepted")
+	if err := RequireTrustedPath(sub); err == nil {
+		t.Fatal("group-writable ancestor accepted")
 	}
-	_ = os.Chmod(filepath.Join(src, "sub", "f"), 0o644)
-	if err := os.Symlink("f", filepath.Join(src, "sub", "link")); err != nil {
+	_ = os.Chmod(opt, 0o755)
+	if err := os.Chown(opt, 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := RequireTrusted(src); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("symlink accepted: %v", err)
-	}
-	_ = os.Remove(filepath.Join(src, "sub", "link"))
-	if err := os.Chown(filepath.Join(src, "sub"), 1, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := RequireTrusted(src); err == nil {
-		t.Fatal("non-root-owned directory accepted")
-	}
-	_ = os.Chown(filepath.Join(src, "sub"), 0, 0)
-	if err := os.Chmod(src, 0o775); err != nil {
-		t.Fatal(err)
-	}
-	if err := RequireTrusted(src); err == nil {
-		t.Fatal("group-writable root accepted")
+	if err := RequireTrustedPath(sub); err == nil {
+		t.Fatal("ancestor owned by another user accepted")
 	}
 }
 
@@ -519,8 +505,8 @@ func TestMergeProvisionBlock(t *testing.T) {
 
 func TestProvisionWritesPrivateFiles(t *testing.T) {
 	base := rootTempDir(t)
-	p := Paths{SrcDir: filepath.Join(base, "src"), AppDir: filepath.Join(base, "app"), AppUser: "root", Service: "explorer.service"}
-	clients := filepath.Join(p.SrcDir, "provision", "clients")
+	p := Paths{BundlesDir: filepath.Join(base, "bundles"), AppDir: filepath.Join(base, "app"), AppUser: "root", Service: "explorer.service"}
+	clients := p.BundlesDir
 	if err := os.MkdirAll(clients, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -623,8 +609,7 @@ func TestEnvTemplateRoundTrips(t *testing.T) {
 
 func TestParseUpdateArgs(t *testing.T) {
 	t.Setenv("EXPLORER_UPDATE_YES", "")
-	t.Setenv("EXPLORER_UPDATE_NO_PULL", "")
-	if o, _ := parseUpdateArgs(nil, false); o.yes || o.noPull {
+	if o, _ := parseUpdateArgs(nil, false); o.yes || o.rebuild {
 		t.Fatalf("%+v", o)
 	}
 	if o, _ := parseUpdateArgs([]string{"--yes"}, false); !o.yes {
@@ -634,8 +619,8 @@ func TestParseUpdateArgs(t *testing.T) {
 	if o, _ := parseUpdateArgs(nil, false); !o.yes {
 		t.Fatal("EXPLORER_UPDATE_YES ignored")
 	}
-	if o, _ := parseUpdateArgs(nil, true); !o.noPull || !o.yes {
-		t.Fatal("rebuild must skip the fetch and the prompt")
+	if o, _ := parseUpdateArgs(nil, true); !o.rebuild || !o.yes {
+		t.Fatal("rebuild must keep the installed release and skip the prompt")
 	}
 	if _, err := parseUpdateArgs([]string{"--bogus"}, false); err == nil {
 		t.Fatal("unknown flag accepted")
@@ -653,22 +638,6 @@ func TestUsageNamesEveryVerb(t *testing.T) {
 	}
 }
 
-func TestResolveGoUsesAnAbsoluteFallback(t *testing.T) {
-	fallback := filepath.Join(t.TempDir(), "go")
-	if err := os.WriteFile(fallback, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := resolveGo(newFake(), fallback); err != nil || got != fallback {
-		t.Fatalf("fallback = %q, %v", got, err)
-	}
-	if got, err := resolveGo(newFake("go"), fallback); err != nil || got != "/usr/bin/go" {
-		t.Fatalf("PATH go = %q, %v", got, err)
-	}
-	if _, err := resolveGo(newFake(), filepath.Join(t.TempDir(), "absent")); err == nil {
-		t.Fatal("missing toolchain not reported")
-	}
-}
-
 func TestCertInfoShowsAnUnverifiableCertificateWithoutSkippingVerification(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer ts.Close()
@@ -676,15 +645,6 @@ func TestCertInfoShowsAnUnverifiableCertificateWithoutSkippingVerification(t *te
 	leaf, verr, err := certInfoAt(context.Background(), "example.com", addr)
 	if err != nil || leaf == nil || verr == nil {
 		t.Fatalf("leaf=%v verr=%v err=%v", leaf, verr, err)
-	}
-}
-
-func TestGitDisablesHooksAndAutoMaintenance(t *testing.T) {
-	f := newFake("git")
-	git(context.Background(), f, "/opt/explorer-src", "fetch", "--quiet", "origin")
-	want := "git -c safe.directory=/opt/explorer-src -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -C /opt/explorer-src fetch --quiet origin"
-	if !f.called(want) {
-		t.Fatalf("git flags missing: %v", f.calls)
 	}
 }
 
@@ -853,16 +813,18 @@ func TestElevateNeverHandsSudoASecret(t *testing.T) {
 		"EXPLORER_BOOTSTRAP_LE_EMAIL=ops@example.com", "AUTH_SIGNING_PUBKEY=public-key-value",
 		"EMAIL_S3_BUCKET=archive.example", "SRC_DIR=/srv/explorer-src", "TERM=xterm",
 		"PATH=/usr/bin", "HOME=/home/op", "EXPLORER_BAD,NAME=1",
+		"GITHUB_TOKEN=github-token-value", "GH_TOKEN=gh-token-value",
 	}
-	argv, withheld := sudoArgv("/usr/local/bin/explorer", "update", []string{"--from-source"}, environ)
+	argv, withheld := sudoArgv("/usr/local/bin/explorer", "update", []string{"--yes"}, environ)
 	want := []string{"sudo",
 		"--preserve-env=AWS_REGION,ELCANO_PASSPHRASE_FILE,EXPLORER_BOOTSTRAP_LE_EMAIL,AUTH_SIGNING_PUBKEY,EMAIL_S3_BUCKET,SRC_DIR,TERM",
-		"--", "/usr/local/bin/explorer", "update", "--from-source"}
+		"--", "/usr/local/bin/explorer", "update", "--yes"}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv\n got %q\nwant %q", argv, want)
 	}
 	wantWithheld := []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "EXPLORER_SESSION_SECRET",
-		"AUTH_CLIENT_SECRET", "EXPLORER_PROVISION_PASSPHRASE", "EXPLORER_RELEASE_BASE_URL"}
+		"AUTH_CLIENT_SECRET", "EXPLORER_PROVISION_PASSPHRASE", "EXPLORER_RELEASE_BASE_URL",
+		"GITHUB_TOKEN", "GH_TOKEN"}
 	if !slices.Equal(withheld, wantWithheld) {
 		t.Fatalf("withheld\n got %q\nwant %q", withheld, wantWithheld)
 	}

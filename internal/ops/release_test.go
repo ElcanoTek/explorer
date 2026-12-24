@@ -13,11 +13,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -381,7 +384,26 @@ func TestFetchReleaseRejectsTamperingAndDowngrades(t *testing.T) {
 		t.Fatalf("moved tag: %v", err)
 	}
 
-	// 8. Downgrade refused without AllowDowngrade, allowed with AllowDowngrade.
+	// 8. release.json disagrees with the signed sums about this binary, or
+	// does not list one for this architecture.
+	resign := func(fx *releaseFixture, from, to string) {
+		man := bytes.ReplaceAll(fx.files["release.json"], []byte(from), []byte(to))
+		fx.files["release.json"] = man
+		fx.files["SHA256SUMS"] = []byte(fmt.Sprintf("%s  explorer-linux-amd64\n%s  release.json\n",
+			sha256Hex(fx.files["explorer-linux-amd64"]), sha256Hex(man)))
+	}
+	if err := runCase(t, func(fx *releaseFixture, _ *fakeVerifier, _ *FetchOptions) {
+		resign(fx, sha256Hex(fx.files["explorer-linux-amd64"]), strings.Repeat("0", 64))
+	}); err == nil || !strings.Contains(err.Error(), "linux/amd64 sha256") {
+		t.Fatalf("manifest digest mismatch: %v", err)
+	}
+	if err := runCase(t, func(fx *releaseFixture, _ *fakeVerifier, _ *FetchOptions) {
+		resign(fx, "linux/amd64", "linux/riscv64")
+	}); err == nil || !strings.Contains(err.Error(), "does not list a linux/amd64 binary") {
+		t.Fatalf("manifest without this arch: %v", err)
+	}
+
+	// 9. Downgrade refused without AllowDowngrade, allowed with AllowDowngrade.
 	if err := runCase(t, func(_ *releaseFixture, _ *fakeVerifier, o *FetchOptions) {
 		o.Current = "v2026.11.08.1"
 	}); !errors.Is(err, ErrDowngrade) {
@@ -395,176 +417,368 @@ func TestFetchReleaseRejectsTamperingAndDowngrades(t *testing.T) {
 	}
 }
 
-func TestDoctorDoesNotRequireGoInSignedReleaseMode(t *testing.T) {
-	fx := newDoctorFixture(t, healthyDotenv())
-	fx.f.tools["git"] = true
-	fx.f.tools["systemctl"] = true
-	checks := fx.run(t)
-	if _, hasGo := checks["go"]; hasGo {
-		t.Fatalf("doctor checked for go in default signed-release mode: %+v", checks["go"])
-	}
-	if checks["git"].Status != "ok" || checks["systemctl"].Status != "ok" {
-		t.Fatalf("git/systemctl checks: %+v %+v", checks["git"], checks["systemctl"])
-	}
-
-	// When EXPLORER_FROM_SOURCE=1, doctor requires go.
-	fx.d.environ = func() map[string]string { return map[string]string{"EXPLORER_FROM_SOURCE": "1"} }
-	checks = fx.run(t)
-	if c, ok := checks["go"]; !ok || c.Status != "fail" {
-		t.Fatalf("expected go check to fail when EXPLORER_FROM_SOURCE=1: %+v", c)
-	}
-
-	// Detached HEAD at a release tag is compared against published release tags
-	// on origin, not unreleased commits on origin/main.
-	_, seed, clone := cloneBehindOrigin(t)
-	gitT(t, seed, "tag", "v2026.11.07.1")
-	gitT(t, seed, "push", "-q", "origin", "refs/tags/v2026.11.07.1")
-	gitT(t, clone, "fetch", "-q", "--tags", "origin")
-	gitT(t, clone, "checkout", "--detach", "-q", "v2026.11.07.1")
-	pushSeed(t, seed, "unreleased commit on main\n")
-	if c := branchCheck(t, clone); c.Status != "ok" || !strings.Contains(c.Detail, "v2026.11.07.1") {
-		t.Fatalf("detached at latest release tag with newer unreleased main: %+v", c)
-	}
-	gitT(t, seed, "tag", "v2026.11.07.2")
-	gitT(t, seed, "push", "-q", "origin", "refs/tags/v2026.11.07.2")
-	if c := branchCheck(t, clone); c.Status != "warn" || !strings.Contains(c.Detail, "behind latest release v2026.11.07.2") {
-		t.Fatalf("detached behind newer release tag: %+v", c)
-	}
-}
-
 func TestParseUpdateArgsReleaseFlags(t *testing.T) {
-	t.Setenv("EXPLORER_FROM_SOURCE", "")
-	t.Setenv("EXPLORER_UPDATE_FROM_SOURCE", "")
-	t.Setenv("EXPLORER_RELEASE_TAG", "")
-	t.Setenv("EXPLORER_UPDATE_TAG", "")
-	t.Setenv("EXPLORER_UPDATE_ALLOW_DOWNGRADE", "")
-
-	o, err := parseUpdateArgs([]string{"--tag", "v2026.11.07.1", "--allow-downgrade", "--from-source"}, false)
-	if err != nil || o.tag != "v2026.11.07.1" || !o.allowDowngrade || !o.fromSource || !o.modeExplicit {
+	for _, name := range []string{"EXPLORER_FROM_SOURCE", "EXPLORER_UPDATE_FROM_SOURCE", "EXPLORER_RELEASE_TAG", "EXPLORER_UPDATE_TAG", "EXPLORER_UPDATE_ALLOW_DOWNGRADE"} {
+		t.Setenv(name, "")
+	}
+	o, err := parseUpdateArgs([]string{"--tag", "v2026.11.07.1", "--allow-downgrade"}, false)
+	if err != nil || o.tag != "v2026.11.07.1" || !o.allowDowngrade {
 		t.Fatalf("o=%+v err=%v", o, err)
 	}
-	o, err = parseUpdateArgs([]string{"--tag=v2026.11.07.2", "--artifact"}, false)
-	if err != nil || o.tag != "v2026.11.07.2" || o.fromSource || !o.modeExplicit {
+	// What scripts/update.sh of an older checkout passes to the release.
+	o, err = parseUpdateArgs([]string{"--no-pull", "--tag=v2026.11.07.2", "--artifact"}, false)
+	if err != nil || o.tag != "v2026.11.07.2" {
 		t.Fatalf("o=%+v err=%v", o, err)
 	}
 	if _, err := parseUpdateArgs([]string{"--tag"}, false); err == nil {
 		t.Fatal("missing --tag value accepted")
 	}
+	if b, err := parseBootstrapArgs([]string{"--source", "/opt/explorer-src", "--tag", "v2026.11.07.1"}); err != nil || b.tag != "v2026.11.07.1" {
+		t.Fatalf("b=%+v err=%v", b, err)
+	}
 }
 
-func TestResolveAndStageSignedReleaseWithoutGo(t *testing.T) {
-	_, seed, clone := cloneBehindOrigin(t)
-	gitT(t, seed, "tag", "v2026.11.07.1")
-	gitT(t, seed, "push", "-q", "origin", "refs/tags/v2026.11.07.1")
-	pushSeed(t, seed, "release two\n")
-	commit2 := gitT(t, seed, "rev-parse", "HEAD")
-	gitT(t, seed, "tag", "v2026.11.07.2")
-	gitT(t, seed, "push", "-q", "origin", "refs/tags/v2026.11.07.2")
+// Asking for an on-box build is refused, by flag and by environment, never
+// silently answered with something else.
+func TestSourceBuildsAreRefused(t *testing.T) {
+	t.Setenv("EXPLORER_FROM_SOURCE", "")
+	t.Setenv("EXPLORER_UPDATE_FROM_SOURCE", "")
+	refused := func(what string, err error) {
+		t.Helper()
+		var ue usageError
+		if !errors.As(err, &ue) || !strings.Contains(err.Error(), "never builds on the box") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	_, err := parseUpdateArgs([]string{"--from-source"}, false)
+	refused("update --from-source", err)
+	_, err = parseBootstrapArgs([]string{"--from-source"})
+	refused("bootstrap --from-source", err)
+	for _, name := range []string{"EXPLORER_FROM_SOURCE", "EXPLORER_UPDATE_FROM_SOURCE"} {
+		t.Setenv(name, "1")
+		_, err = parseUpdateArgs(nil, true)
+		refused(name+" rebuild", err)
+		_, err = parseBootstrapArgs(nil)
+		refused(name+" bootstrap", err)
+		t.Setenv(name, "")
+	}
+}
 
-	fx := newReleaseFixture(t, "v2026.11.07.2", commit2)
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A token is optional, goes only to GitHub's API, and a bad one does not
+// break a read that needs none.
+func TestLatestTagTokenHandling(t *testing.T) {
+	t.Setenv("EXPLORER_RELEASE_LATEST_URL", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	var seen []string
+	answer := func(string) int { return http.StatusOK }
+	d := &Downloader{Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		auth := r.Header.Get("Authorization")
+		seen = append(seen, r.URL.Host+" "+auth)
+		return &http.Response{StatusCode: answer(auth), Header: http.Header{}, Request: r,
+			Body: io.NopCloser(strings.NewReader(`{"tag_name":"v2026.12.24.1"}`))}, nil
+	})}}
+	check := func(what string, want ...string) {
+		t.Helper()
+		seen = nil
+		tag, err := d.LatestTag(context.Background())
+		if err != nil || tag.String() != "v2026.12.24.1" || !slices.Equal(seen, want) {
+			t.Fatalf("%s: tag=%v err=%v requests=%q", what, tag, err, seen)
+		}
+	}
+	check("no token", "api.github.com ")
+	t.Setenv("GH_TOKEN", "t0k")
+	check("GH_TOKEN", "api.github.com Bearer t0k")
+	answer = func(auth string) int {
+		if auth != "" {
+			return http.StatusUnauthorized
+		}
+		return http.StatusOK
+	}
+	check("rejected token", "api.github.com Bearer t0k", "api.github.com ")
+	for _, other := range []string{"http://api.github.com/x", "https://api.github.com.example/x", "https://mirror.example/latest"} {
+		if tok := githubToken(other); tok != "" {
+			t.Errorf("token offered to %s", other)
+		}
+	}
+	answer = func(string) int { return http.StatusForbidden }
+	if _, err := d.LatestTag(context.Background()); err == nil || !strings.Contains(err.Error(), "GITHUB_TOKEN") {
+		t.Fatalf("rate limit: %v", err)
+	}
+}
+
+// updateFixture is an app directory with v2026.11.07.1 recorded, and a server
+// publishing v2026.11.07.2 as the latest release.
+type updateFixture struct {
+	p   Paths
+	fx  *releaseFixture
+	srv *httptest.Server
+}
+
+func newUpdateFixture(t *testing.T) *updateFixture {
+	t.Helper()
+	asTestUser(t)
+	base := privateTempDir(t)
+	p := Paths{AppDir: filepath.Join(base, "app"), CacheDir: filepath.Join(base, "cache")}
+	if err := os.MkdirAll(filepath.Dir(p.BinPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p.BinPath(), "installed binary", 0o755)
+	writeFile(t, p.RevisionFile(), revOld+"\n", 0o644)
+	if err := writeInstalledRelease(p, mustTag(t, "v2026.11.07.1"), revOld); err != nil {
+		t.Fatal(err)
+	}
+	fx := newReleaseFixture(t, "v2026.11.07.2", revNew)
 	srv := fx.server(t)
-	t.Setenv("EXPLORER_RELEASE_BASE_URL", srv.URL)
-	t.Setenv("EXPLORER_RELEASE_LATEST_URL", srv.URL+"/latest")
-	t.Setenv("EXPLORER_RELEASE_STAGING", "")
+	stubReleases(t, srv.URL)
+	return &updateFixture{p: p, fx: fx, srv: srv}
+}
 
-	origVerifier := newReleaseVerifier
-	t.Cleanup(func() { newReleaseVerifier = origVerifier })
+// stubReleases points the updater at a fake release server and verifier.
+func stubReleases(t *testing.T, serverURL string) {
+	t.Helper()
+	t.Setenv("EXPLORER_RELEASE_BASE_URL", serverURL)
+	t.Setenv("EXPLORER_RELEASE_LATEST_URL", serverURL+"/latest")
+	for _, name := range []string{"EXPLORER_RELEASE_STAGING", "EXPLORER_RELEASE_COMMIT", "EXPLORER_RELEASE_TAG", "EXPLORER_UPDATE_TAG",
+		"EXPLORER_COSIGN_CACHE", "EXPLORER_FROM_SOURCE", "EXPLORER_UPDATE_FROM_SOURCE", "EXPLORER_UPDATE_ALLOW_DOWNGRADE"} {
+		t.Setenv(name, "")
+	}
+	orig := newReleaseVerifier
+	t.Cleanup(func() { newReleaseVerifier = orig })
 	newReleaseVerifier = func(context.Context, *Downloader, Paths, string) (Verifier, error) {
 		return &fakeVerifier{}, nil
 	}
+}
 
-	r := newFake("git")
-	r.real["git"] = true
-	p := Paths{SrcDir: clone, AppDir: filepath.Join(t.TempDir(), "app"), BuildCache: filepath.Join(t.TempDir(), "cache")}
-	u, _ := testUI()
-	before := gitT(t, clone, "rev-parse", "HEAD")
-	targetTag, after, err := resolveReleaseTarget(context.Background(), u, r, p, updateOpts{yes: true}, before, before, "v2026.11.07.1", strings.NewReader(""))
-	if err != nil {
+func (f *updateFixture) choose(o updateOpts, answer string) (Tag, bool, string, error) {
+	u, buf := testUI()
+	tag, install, err := chooseRelease(context.Background(), u, f.p, o, readInstalledRelease(f.p), strings.NewReader(answer))
+	return tag, install, buf.String(), err
+}
+
+func TestChooseRelease(t *testing.T) {
+	f := newUpdateFixture(t)
+
+	tag, install, out, err := f.choose(updateOpts{}, "y\n")
+	if err != nil || !install || tag != f.fx.tag || !strings.Contains(out, "compare/v2026.11.07.1...v2026.11.07.2") {
+		t.Fatalf("latest: %v %v %v\n%s", tag, install, err, out)
+	}
+	if _, _, _, err := f.choose(updateOpts{}, ""); err == nil || err.Error() != "cancelled" {
+		t.Fatalf("no answer: %v", err)
+	}
+	// A server (or operator) naming an older release is refused.
+	older := updateOpts{yes: true, tag: "v2026.11.06.9"}
+	if _, _, _, err := f.choose(older, ""); !errors.Is(err, ErrDowngrade) {
+		t.Fatalf("downgrade: %v", err)
+	}
+	older.allowDowngrade = true
+	if tag, install, _, err := f.choose(older, ""); err != nil || !install || tag.String() != "v2026.11.06.9" {
+		t.Fatalf("allowed downgrade: %v %v %v", tag, install, err)
+	}
+	// Rebuild stays on the installed release however new the latest is.
+	if tag, install, _, err := f.choose(updateOpts{yes: true, rebuild: true}, ""); err != nil || !install || tag.String() != "v2026.11.07.1" {
+		t.Fatalf("rebuild: %v %v %v", tag, install, err)
+	}
+	// The installed tag with a changed binary is reinstalled, not skipped.
+	writeFile(t, f.p.BinPath(), "tampered", 0o755)
+	if _, install, out, err := f.choose(updateOpts{yes: true, tag: "v2026.11.07.1"}, ""); err != nil || !install || !strings.Contains(out, "reinstalling") {
+		t.Fatalf("tampered: %v %v\n%s", install, err, out)
+	}
+
+	// Without a record: rebuild has nothing to go by, update warns and goes on.
+	_ = os.Remove(f.p.ReleaseFile())
+	if _, _, _, err := f.choose(updateOpts{yes: true, rebuild: true}, ""); err == nil || !strings.Contains(err.Error(), "run: explorer update") {
+		t.Fatalf("rebuild without a record: %v", err)
+	}
+	if tag, install, out, err := f.choose(updateOpts{yes: true}, ""); err != nil || !install || tag != f.fx.tag || !strings.Contains(out, "cannot be checked") {
+		t.Fatalf("update without a record: %v %v %v\n%s", tag, install, err, out)
+	}
+}
+
+func TestInstalledReleaseRecord(t *testing.T) {
+	f := newUpdateFixture(t)
+	rec := readInstalledRelease(f.p)
+	if rec == nil || rec.tagString() != "v2026.11.07.1" || rec.commit != revOld || !releaseBinaryMatches(f.p, rec) {
+		t.Fatalf("record: %+v", rec)
+	}
+	if pinnedCommit(rec.tag, rec) != revOld || pinnedCommit(f.fx.tag, rec) != "" {
+		t.Fatal("only a reinstall of the installed tag is pinned to its commit")
+	}
+	writeFile(t, f.p.BinPath(), "tampered", 0o755)
+	if releaseBinaryMatches(f.p, rec) {
+		t.Fatal("a changed binary still matches")
+	}
+	// Something else was installed since: the record is stale.
+	writeFile(t, f.p.RevisionFile(), revNew+"\n", 0o644)
+	if rec := readInstalledRelease(f.p); rec != nil {
+		t.Fatalf("stale record believed: %+v", rec)
+	}
+	// The receipt of an updater from before the binary-only standard counts
+	// when it names the installed commit.
+	if err := EnsurePrivateDir(f.p.CosignCacheDir()); err != nil {
 		t.Fatal(err)
 	}
-	if targetTag.String() != "v2026.11.07.2" || after != commit2 {
-		t.Fatalf("targetTag=%s after=%s want %s", targetTag, after, commit2)
+	writeFile(t, f.p.legacyReleaseReceipt(), "v2026.11.07.2 "+revNew+" "+strings.Repeat("a", 64)+"\n", 0o600)
+	if rec := readInstalledRelease(f.p); rec.tagString() != "v2026.11.07.2" {
+		t.Fatalf("legacy receipt: %+v", rec)
 	}
+	writeFile(t, f.p.RevisionFile(), revOld+"\n", 0o644)
+	if rec := readInstalledRelease(f.p); rec.tagString() != "v2026.11.07.1" {
+		t.Fatalf("a stale legacy receipt won: %+v", rec)
+	}
+}
 
-	staging := privateTempDir(t)
-	dst := filepath.Join(staging, "explorer")
-	if err := stageSignedRelease(context.Background(), p, targetTag, after, "v2026.11.07.1", false, staging, dst); err != nil {
-		t.Fatal(err)
+func TestStageSignedRelease(t *testing.T) {
+	f := newUpdateFixture(t)
+	ctx := context.Background()
+	stage := func(commit string) (string, string, error) {
+		dir := privateTempDir(t)
+		dst := filepath.Join(dir, "explorer")
+		got, err := stageSignedRelease(ctx, f.p, f.fx.tag, commit, "v2026.11.07.1", false, dir, dst)
+		return got, dst, err
+	}
+	// The commit comes from the signed release.json: no git, no checkout.
+	got, dst, err := stage("")
+	if err != nil || got != revNew {
+		t.Fatalf("commit %q, %v", got, err)
 	}
 	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("staged binary: %v %v", fi, err)
 	}
-
-	// Downgrade from a newer untagged source commit (curTagStr == "") is refused
-	// unless allowDowngrade is true.
-	pushSeed(t, seed, "untagged newer source commit\n")
-	gitT(t, clone, "fetch", "-q", "origin", "main")
-	gitT(t, clone, "checkout", "-q", "-B", "main", "origin/main")
-	untaggedTip := gitT(t, clone, "rev-parse", "HEAD")
-	if _, _, err := resolveReleaseTarget(context.Background(), u, r, p, updateOpts{yes: true}, untaggedTip, untaggedTip, "", strings.NewReader("")); !errors.Is(err, ErrDowngrade) {
-		t.Fatalf("downgrade from untagged source commit not refused: %v", err)
-	}
-	if _, gotAfter, err := resolveReleaseTarget(context.Background(), u, r, p, updateOpts{yes: true, allowDowngrade: true}, untaggedTip, untaggedTip, "", strings.NewReader("")); err != nil || gotAfter != commit2 {
-		t.Fatalf("allowDowngrade from untagged source commit failed: %v %s", err, gotAfter)
+	if _, _, err := stage(revOld); err == nil || !strings.Contains(err.Error(), "refusing a release whose tag was moved") {
+		t.Fatalf("moved tag: %v", err)
 	}
 
-	// Legacy bridge handoff (o.noPull=true with o.baseSHA set when HEAD moved to
-	// an untagged commit ahead of the latest published release) resolves the
-	// latest published release instead of failing.
-	if gotTag, gotAfter, err := resolveReleaseTarget(context.Background(), u, r, p, updateOpts{yes: true, noPull: true, baseSHA: commit2}, commit2, untaggedTip, "", strings.NewReader("")); err != nil || gotTag != targetTag || gotAfter != commit2 {
-		t.Fatalf("bridge handoff on untagged HEAD failed: tag=%s after=%s err=%v", gotTag, gotAfter, err)
+	// Once cached, the release stays installable after GitHub prunes it.
+	t.Setenv("EXPLORER_RELEASE_BASE_URL", f.srv.URL+"/pruned")
+	if got, _, err := stage(""); err != nil || got != revNew {
+		t.Fatalf("from the cache: %q %v", got, err)
 	}
 
-	// Source-mode update with --tag checks out the requested tag in detached HEAD
-	// without force-resetting a divergent local main branch.
-	origTrusted := checkTrustedCheckout
-	t.Cleanup(func() { checkTrustedCheckout = origTrusted })
-	checkTrustedCheckout = func(string) error { return nil }
-	gitT(t, clone, "checkout", "-q", "-B", "main", untaggedTip)
-	writeFile(t, filepath.Join(clone, "local-patch.txt"), "local-only\n", 0o644)
-	gitT(t, clone, "add", "local-patch.txt")
-	gitT(t, clone, "commit", "-q", "-m", "local patch on main")
-	divergentMain := gitT(t, clone, "rev-parse", "refs/heads/main")
-	if _, gotAfter, err := resolveSourceTarget(context.Background(), u, r, p, updateOpts{fromSource: true, tag: "v2026.11.07.1", allowDowngrade: true, yes: true}, divergentMain, strings.NewReader("")); err != nil || gotAfter != before {
-		t.Fatalf("resolveSourceTarget --from-source --tag failed: after=%s err=%v", gotAfter, err)
+	// install.sh hands over a release it staged; its claimed tag is only
+	// used once the signature confirms it.
+	dir := filepath.Join(f.p.ReleaseCacheDir(), f.fx.tag.String())
+	t.Setenv("EXPLORER_RELEASE_STAGING", dir)
+	if tag, _, _, err := f.choose(updateOpts{yes: true}, ""); err != nil || tag != f.fx.tag {
+		t.Fatalf("staged tag: %v %v", tag, err)
 	}
-	if gotHead := gitT(t, clone, "rev-parse", "HEAD"); gotHead != before {
-		t.Fatalf("HEAD after resolveSourceTarget = %s, want %s", gotHead, before)
+	if got, _, err := stage(""); err != nil || got != revNew {
+		t.Fatalf("pre-staged: %q %v", got, err)
 	}
-	if gotMain := gitT(t, clone, "rev-parse", "refs/heads/main"); gotMain != divergentMain {
-		t.Fatalf("refs/heads/main was clobbered: got %s, want %s", gotMain, divergentMain)
+	u, _ := testUI()
+	out := filepath.Join(privateTempDir(t), "explorer")
+	if commit, tag, err := stageBootstrapBinary(ctx, u, f.p, bootstrapOpts{}, filepath.Dir(out), out); err != nil || commit != revNew || tag != f.fx.tag {
+		t.Fatalf("bootstrap: %s %v %v", commit, tag, err)
 	}
-
-	// Cached release bundle allows signed rollback even after remote release
-	// assets are pruned (404).
-	t.Setenv("EXPLORER_RELEASE_BASE_URL", srv.URL+"/pruned")
-	dstCached := filepath.Join(staging, "explorer-from-cache")
-	if err := stageSignedRelease(context.Background(), p, targetTag, after, "v2026.11.07.3", true, staging, dstCached); err != nil {
-		t.Fatalf("stageSignedRelease from local release cache failed: %v", err)
-	}
-	t.Setenv("EXPLORER_RELEASE_BASE_URL", srv.URL)
-
-	// Same-revision source build (before == after without matching release receipt)
-	// does not no-op until the verified release binary receipt matches.
-	if err := os.MkdirAll(filepath.Dir(p.BinPath()), 0o755); err != nil {
+	// Re-running the installer must not silently go back a release.
+	if err := writeInstalledRelease(f.p, mustTag(t, "v2026.11.07.3"), revOld); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, p.BinPath(), "source-built-binary", 0o755)
-	if releaseBinaryMatches(p, targetTag, commit2) {
-		t.Fatal("releaseBinaryMatches succeeded without receipt")
+	if _, _, err := stageBootstrapBinary(ctx, u, f.p, bootstrapOpts{}, filepath.Dir(out), out+"2"); !errors.Is(err, ErrDowngrade) {
+		t.Fatalf("bootstrap to an older latest: %v", err)
 	}
-	if gotTag, gotAfter, err := resolveReleaseTarget(context.Background(), u, r, p, updateOpts{yes: true}, commit2, commit2, targetTag.String(), strings.NewReader("")); err != nil || gotTag != targetTag || gotAfter != commit2 {
-		t.Fatalf("same-revision source build took no-op: tag=%s after=%s err=%v", gotTag, gotAfter, err)
+	writeFile(t, filepath.Join(dir, ManifestFile), strings.ReplaceAll(string(f.fx.files[ManifestFile]), "2026.11.07.2", "2026.11.07.9"), 0o600)
+	if _, _, err := stage(""); err == nil {
+		t.Fatal("a tampered staging directory was accepted")
 	}
-	if err := writeInstalledRelease(p, targetTag, commit2, p.BinPath()); err != nil {
-		t.Fatal(err)
+}
+
+// install.sh has no lock file beside it and carries the pins itself, and
+// brings neither a checkout nor a toolchain to the box.
+func TestInstallScriptPinsAndStaysBinaryOnly(t *testing.T) {
+	root := filepath.Join("..", "..")
+	script := readFile(t, filepath.Join(root, "install.sh"))
+	pin := PinnedCosign()
+	for _, want := range []string{
+		`COSIGN_VERSION="` + pin.Version + `"`,
+		`COSIGN_SHA256_AMD64="` + pin.SHA256["linux/amd64"] + `"`,
+		`COSIGN_SHA256_ARM64="` + pin.SHA256["linux/arm64"] + `"`,
+		`REPO="` + ReleaseRepository + `"`,
+		`IDENTITY="` + strings.Replace(SignerIdentity, ReleaseRepository, "${REPO}", 1) + `"`,
+		`ISSUER="` + OIDCIssuer + `"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install.sh lacks %s", want)
+		}
 	}
-	if !releaseBinaryMatches(p, targetTag, commit2) {
-		t.Fatal("releaseBinaryMatches failed after writing receipt")
+	for _, name := range []string{"install.sh", "scripts/bootstrap.sh", "scripts/update.sh"} {
+		for i, line := range strings.Split(readFile(t, filepath.Join(root, name)), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if m := regexp.MustCompile(`\bgit (clone|fetch|-C|checkout)\b|golang|\bgo build\b|explorer-src`).FindString(line); m != "" {
+				t.Errorf("%s:%d uses %q", name, i+1, m)
+			}
+		}
 	}
-	writeFile(t, p.BinPath(), "tampered-binary", 0o755)
-	if releaseBinaryMatches(p, targetTag, commit2) {
-		t.Fatal("releaseBinaryMatches succeeded after binary changed")
+}
+
+// The shell half of the verification, with a stub cosign that accepts a
+// bundle saying "sig:<file>" for exactly the release identity.
+func TestInstallScriptVerifiesARelease(t *testing.T) {
+	script := readFile(t, filepath.Join("..", "..", "install.sh"))
+	lib, ok := strings.CutSuffix(strings.TrimSpace(script), `main "$@"`)
+	if !ok {
+		t.Fatal("install.sh does not end by calling main")
+	}
+	dir := privateTempDir(t)
+	libFile := filepath.Join(dir, "lib.sh")
+	writeFile(t, libFile, lib, 0o600)
+	cosign := filepath.Join(dir, "cosign")
+	writeFile(t, cosign, `#!/bin/bash
+[[ $1 == verify-blob && $2 == --bundle && $4 == --certificate-identity && $5 == "`+SignerIdentity+`" \
+  && $6 == --certificate-oidc-issuer && $7 == "`+OIDCIssuer+`" && $3 == "$8.sigstore.json" && $(<"$3") == "sig:${8##*/}" ]]
+`, 0o755)
+	run := func(expr string, args ...string) (string, error) {
+		out, err := exec.Command("bash", append([]string{"-c", `source "$1"; shift; ` + expr, "test", libFile}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+	for name, tc := range map[string]struct {
+		mutate func(map[string][]byte)
+		tag    string
+		want   string // "" = accepted
+	}{
+		"good":              {tag: "v2026.11.07.2"},
+		"tampered binary":   {tag: "v2026.11.07.2", want: "does not match the signed SHA256SUMS", mutate: func(f map[string][]byte) { f["explorer-linux-amd64"] = []byte("x") }},
+		"tampered json":     {tag: "v2026.11.07.2", want: "release.json does not match", mutate: func(f map[string][]byte) { f["release.json"] = []byte("{}") }},
+		"unsigned sums":     {tag: "v2026.11.07.2", want: "FAILED for SHA256SUMS", mutate: func(f map[string][]byte) { f["SHA256SUMS.sigstore.json"] = nil }},
+		"unsigned binary":   {tag: "v2026.11.07.2", want: "FAILED for explorer-linux-amd64", mutate: func(f map[string][]byte) { f["explorer-linux-amd64.sigstore.json"] = nil }},
+		"another tag":       {tag: "v2026.11.07.3", want: "served under another tag"},
+		"binary not listed": {tag: "v2026.11.07.2", want: "explorer-linux-amd64 does not match", mutate: func(f map[string][]byte) { f["SHA256SUMS"] = []byte("") }},
+	} {
+		fx := newReleaseFixture(t, "v2026.11.07.2", revNew)
+		if tc.mutate != nil {
+			tc.mutate(fx.files)
+		}
+		rel := privateTempDir(t)
+		for file, data := range fx.files {
+			writeFile(t, filepath.Join(rel, file), string(data), 0o600)
+		}
+		out, err := run(`verify_release "$@"`, cosign, rel, tc.tag, "amd64")
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(out, tc.want)) {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+	}
+
+	// A cosign other than the pinned one never runs.
+	t.Setenv("EXPLORER_COSIGN_BIN", cosign)
+	if out, err := run(`ensure_cosign "$@"`, filepath.Join(dir, "cache"), "amd64"); err == nil || !strings.Contains(out, "not the pinned build") {
+		t.Errorf("unpinned cosign: %v\n%s", err, out)
+	}
+	fx := newReleaseFixture(t, "v2026.11.07.2", revNew)
+	t.Setenv("EXPLORER_RELEASE_LATEST_URL", fx.server(t).URL+"/latest")
+	if out, err := run(`latest_tag`); err != nil || out != "v2026.11.07.2" {
+		t.Errorf("latest_tag: %v %q", err, out)
+	}
+	for _, args := range [][]string{{"--from-source"}, {"--bogus"}, {"--tag"}} {
+		var ee *exec.ExitError
+		if _, err := run(`main "$@"`, args...); !errors.As(err, &ee) || ee.ExitCode() != 2 {
+			t.Errorf("install.sh %v: %v, want exit 2", args, err)
+		}
 	}
 }
 
@@ -611,15 +825,6 @@ func TestVersionAndReleaseScriptsContract(t *testing.T) {
 	permCmd.Env = append(os.Environ(), "RETRY_BASE_DELAY=0", "RETRY_ATTEMPTS=3")
 	if out, err := permCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "retrying cannot fix") {
 		t.Fatalf("expected permanent error not to retry: %v\n%s", err, out)
-	}
-
-	// install.sh does not unconditionally install golang.
-	installSh, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(installSh, []byte("golang")) {
-		t.Fatal("install.sh still installs golang on the default artifact path")
 	}
 
 	// .github/workflows/release.yml pins SignerIdentity and cosign.lock.

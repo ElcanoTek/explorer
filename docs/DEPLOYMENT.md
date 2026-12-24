@@ -1,7 +1,8 @@
 # Deploying Explorer
 
 The authoritative deployment guide. Every path and command below is taken
-from the scripts and unit files in this repository (`scripts/`, `deploy/`) —
+from the code and unit files in this repository (`install.sh`,
+`internal/ops`, `deploy/`) —
 if you change those, change this document too.
 
 Explorer is one Go binary, `/opt/explorer/bin/explorer`, run as a single
@@ -10,6 +11,12 @@ in-memory caches (attachments are streamed from memory and never written to
 disk); central-auth deployments additionally keep a small SQLite
 access/session database under `/var/lib/explorer`. There is no queue or cache
 server.
+
+**A box is binary-only.** It holds the signed release binary, its
+configuration and state, and the systemd and Caddy files that binary carries
+inside it. There is no source checkout, and no Git, Go or Node is needed:
+releases are built and signed by CI (`.github/workflows/release.yml`), and
+nothing is ever built on the box.
 
 - [Prerequisites](#prerequisites)
 - [Install](#install)
@@ -24,24 +31,26 @@ server.
 - [Health checks](#health-checks)
 - [Troubleshooting](#troubleshooting)
 - [Upgrading from the Python release](#upgrading-from-the-python-release)
-- [Manual install](#manual-install-without-bootstrapsh)
+- [Manual install](#manual-install-without-installsh)
 
 ## Prerequisites
 
-**Supported OS.** `scripts/bootstrap.sh` installs packages with `dnf` and is
+**Supported OS.** The installer installs packages with `dnf` and is
 written for **Fedora 39+, RHEL 9+, AlmaLinux/Rocky 9+**. It also assumes
-`systemd`, and handles SELinux (it stages builds next to `/opt/explorer`
+`systemd`, and handles SELinux (it stages releases next to `/opt/explorer`
 rather than in `/tmp`, and runs `restorecon` after swapping files in). It
 will not run on Debian/Ubuntu without translating the package step; see
-[Manual install](#manual-install-without-bootstrapsh).
+[Manual install](#manual-install-without-installsh).
 
-**Packages** (installed for you by bootstrap): `git`, `curl`, and
-`ca-certificates`. By default, `bootstrap` and `explorer update` download and
-verify the latest keyless Sigstore-signed release binary (`vYYYY.MM.DD.N`)
-using the `cosign` digest pinned in `cosign.lock` — no Go toolchain is needed
-on the box. Pass `--from-source` (or `EXPLORER_FROM_SOURCE=1`) to install
-`golang` and compile from the verified checkout instead (with `GOTOOLCHAIN=auto`
-using Explorer's root-owned build cache).
+**Packages** (installed for you): `ca-certificates`, and `curl` when it is
+missing. Signatures are checked with the `cosign` build whose digest is pinned
+in `cosign.lock`; it is downloaded to `/var/cache/explorer-build/cosign`.
+
+**Outbound HTTPS** to `api.github.com`, `github.com` and its download hosts,
+and Sigstore's trust root (`tuf-repo-cdn.sigstore.dev`). The repository is
+public, so no GitHub token or SSH key is needed. If the box shares an address
+that uses up GitHub's anonymous API limit, set `GITHUB_TOKEN` (or `GH_TOKEN`)
+in a root shell; it is sent only to `api.github.com`.
 
 **You also need:**
 
@@ -56,12 +65,15 @@ using Explorer's root-owned build cache).
 ## Install
 
 ```bash
-sudo dnf install -y git
-sudo git clone https://github.com/ElcanoTek/explorer.git /opt/explorer-src
-sudo bash /opt/explorer-src/scripts/bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/ElcanoTek/explorer/main/install.sh | sudo bash
 ```
 
-`bootstrap.sh` is interactive and **safe to re-run** — it re-reads the
+Add `-s -- --tag vYYYY.MM.DD.N` after `bash` to install a specific release
+(one published since boxes became binary-only; an older binary expects a
+checkout). The script verifies the release and runs its `explorer bootstrap`;
+once installed, `sudo explorer bootstrap` does the same.
+
+Bootstrap is interactive and **safe to re-run** — it re-reads the
 existing `/opt/explorer/.env` and only prompts for values that are still
 missing. On a re-run it updates only the settings it manages, in place
 (`internal/dotenv`, the same parser the service uses), and keeps every
@@ -87,15 +99,15 @@ knobs, custom keys and the `explorer provision` block. In order it:
    when `sshd -T` still reports `passwordauthentication yes` or
    `permitrootlogin yes`.
 2. Creates the `explorer` system user and `/opt/explorer`.
-3. Seeds `/opt/explorer-src` (with `.git`, so updates can `git fetch --tags`).
-4. Downloads and verifies the latest signed release binary (`SHA256SUMS` +
-   `.sigstore.json`, `release.json` matching the tag and commit, and
-   `explorer-linux-<arch>` + `.sigstore.json` verified against
-   `.github/workflows/release.yml@refs/heads/main` with the pinned `cosign` in
-   `cosign.lock`; or builds from source when `--from-source` is passed), checks
-   out the release commit in `/opt/explorer-src`, and installs the binary as
-   `/opt/explorer/bin/explorer`, with the commit it was built from recorded
-   in `/opt/explorer/.explorer-revision`. Anything else in `/opt/explorer`
+3. Downloads the latest signed release (or `--tag`) and verifies it:
+   `SHA256SUMS` + `.sigstore.json` and `explorer-linux-<arch>` +
+   `.sigstore.json` against the identity
+   `.github/workflows/release.yml@refs/heads/main` with the pinned `cosign`,
+   and `release.json` for the tag, the commit and this architecture's SHA-256.
+   A re-run refuses a "latest" older than the installed release.
+4. Installs the binary as `/opt/explorer/bin/explorer`, with its commit in
+   `/opt/explorer/.explorer-revision` and its tag, commit and SHA-256 in
+   `/opt/explorer/.explorer-release`. Anything else in `/opt/explorer`
    that is not the env files (a Python-era install's source copy and
    `.venv`, an env backup, your own files, other files in `bin/`) is moved
    to `/opt/explorer-preserved/<time>/`, never deleted. Remove that folder
@@ -137,6 +149,7 @@ Set `EXPLORER_BOOTSTRAP_NON_INTERACTIVE=1` plus the values you want; any
 prompt with no value and no default aborts the run.
 
 ```bash
+curl -fsSLO https://raw.githubusercontent.com/ElcanoTek/explorer/main/install.sh
 sudo EXPLORER_BOOTSTRAP_NON_INTERACTIVE=1 \
      EXPLORER_AUTH_MODE='elcano' \
      AUTH_SIGNING_PUBKEY='...' \
@@ -146,14 +159,14 @@ sudo EXPLORER_BOOTSTRAP_NON_INTERACTIVE=1 \
      EXPLORER_BOOTSTRAP_SETUP_CADDY=Y \
      EXPLORER_BOOTSTRAP_USE_LETSENCRYPT=Y \
      EXPLORER_BOOTSTRAP_LE_EMAIL='ops@example.com' \
-     bash /opt/explorer-src/scripts/bootstrap.sh
+     bash install.sh
 ```
 
 For a client deployment, use `EXPLORER_AUTH_MODE='central'` and also provide
 `AUTH_ISSUER_URL`, `EXPLORER_PUBLIC_URL`, `AUTH_CLIENT_ID`, and the registered
 `AUTH_CLIENT_SECRET`. sudo logs every `NAME=value` written on its command line, so
 export `AUTH_CLIENT_SECRET` (and any other secret) in a root shell
-(`sudo -i`) and run `bash /opt/explorer-src/scripts/bootstrap.sh` from there
+(`sudo -i`) and run `bash install.sh` from there
 rather than putting it in the `sudo` line above. After bootstrap, grant the first user access with
 `sudo explorer access grant user@example.com`.
 
@@ -164,8 +177,8 @@ to rename it to `EXPLORER_BOOTSTRAP_HOSTNAME` whatever its current name.
 
 ### Optional: encrypted config bundles
 
-`sudo explorer provision` decrypts `provision/clients/<name>.env.enc` (the
-format `openssl enc -aes-256-cbc -pbkdf2 -iter 600000` writes; Explorer
+`sudo explorer provision` decrypts
+`/etc/elcano/explorer/clients/<name>.env.enc` (root-only; the format `openssl enc -aes-256-cbc -pbkdf2 -iter 600000` writes; Explorer
 decrypts it natively) and merges the `KEY=VALUE` pairs into `/opt/explorer/.env`
 inside a marked block, leaving everything outside that block untouched. It is
 a convenience for pushing one shared config to several hosts and is entirely
@@ -181,12 +194,13 @@ present, bootstrap silently skips this step.
 
 | Path | Owner | What it is |
 |---|---|---|
-| `/opt/explorer-src` | `root:root`, not group/other-writable | Trusted Git checkout. `explorer update` fetches here. Root refuses symlinks or non-root-owned content before building from it. |
-| `/opt/explorer` | `root:root`, `0755` | Application directory. Holds only the binary, the revision marker and the dotenv files. |
+| `/opt/explorer` | `root:root`, `0755` | Application directory. Holds only the binary, its two markers and the dotenv files. |
 | `/opt/explorer/bin/explorer` | `root:root`, `0755` | The service binary. Templates, static assets, the systemd unit, the Caddy template and the motd are compiled into it. |
 | `/opt/explorer/.explorer-revision` | `root:root`, `0644` | Commit the installed binary was built from; prevents a rolled-back install being mistaken for current. |
+| `/opt/explorer/.explorer-release` | `root:root`, `0644` | The installed signed release: tag, commit and binary SHA-256. `explorer update` refuses to go below it, `explorer rebuild` reinstalls it, and `explorer doctor` checks the binary against it. |
 | `/opt/explorer/.env` | `explorer:explorer`, `0600` | Configuration and secrets. Never overwritten by an update. |
-| `/var/cache/explorer-build` | `root:root`, `0700` | Pinned `cosign` cache (`cosign/`, plus `installed-release` receipt) and optional `--from-source` Go build/module/toolchain cache. |
+| `/var/cache/explorer-build/cosign` | `root:root`, `0700` | The pinned `cosign`, and the verified bundles of the releases last installed here (`releases/<tag>`). |
+| `/etc/elcano/explorer/clients` | `root:root`, `0700` | Optional encrypted config bundles for `explorer provision`. |
 | `/var/lib/explorer/access.db` | `explorer:explorer`, `0600` | Central-mode email access list and app-scoped session hashes. Contains no passwords. |
 | `/etc/systemd/system/explorer.service` | root | Unit, reinstalled on every update. |
 | `/etc/tmpfiles.d/explorer.conf` | root | Creates `/var/lib/explorer` on boot. |
@@ -749,7 +763,7 @@ bootstrap answers such as `EMAIL_S3_BUCKET`, `AWS_REGION` or
 write each kept variable to its log with its value (`ENV=NAME=value`), so
 nothing else is kept: not a secret the CLI reads (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AUTH_CLIENT_SECRET`, `EXPLORER_SESSION_SECRET`,
-`EXPLORER_PROVISION_PASSPHRASE`), not a listed URL that carries a user or
+`EXPLORER_PROVISION_PASSPHRASE`, `GITHUB_TOKEN`, `GH_TOKEN`), not a listed URL that carries a user or
 password, and not any other variable, whatever its prefix. The CLI names the
 secrets and URLs it left out, and the elevated command reads secrets from
 `/opt/explorer/.env` or prompts for them. To script a secret into `explorer bootstrap` or `explorer provision`, export it
@@ -761,8 +775,8 @@ in a root shell (`sudo -i`) and run the command there: a value written on a
 | `explorer start` / `stop` / `restart` / `status` | `sudo systemctl <verb> explorer.service` |
 | `explorer logs` | `sudo journalctl -fu explorer.service` |
 | `explorer logs -n 200 --since '1 hour ago'` | extra args pass straight through to `journalctl` |
-| `explorer update` | fetch, build, staged swap, health check, automatic rollback |
-| `explorer rebuild` | the same for the current checkout, no fetch |
+| `explorer update` | download and verify the latest signed release, staged swap, health check, automatic rollback |
+| `explorer rebuild` | the same for the release already installed: repairs a damaged binary, unit or CLI |
 | `explorer doctor [--json] [--strict]` | read-only diagnostics; exits 1 when a check fails (`--strict`: or warns). `--check` is accepted and means the same |
 | `explorer bootstrap` | re-run the installer (safe; keeps every setting it does not manage) |
 | `explorer provision [--client=NAME]` | merge an encrypted config bundle into `.env` |
@@ -776,10 +790,9 @@ in a root shell (`sudo -i`) and run the command there: a value written on a
 ## Updating and rolling back
 
 ```bash
-sudo explorer update                        # shows incoming commits, asks to confirm
+sudo explorer update                        # latest signed release, asks to confirm
 sudo explorer update --yes                  # unattended (latest signed release)
 sudo explorer update --tag v2026.11.07.1    # install a specific signed release
-sudo explorer update --from-source          # install golang (if needed) + compile from /opt/explorer-src
 echo y | sudo explorer update               # also works over a non-interactive ssh
 sudo EXPLORER_UPDATE_YES=1 explorer update
 ```
@@ -788,36 +801,28 @@ The update is **staged and automatically rolled back**. Before it stops the
 running service, the new version checks the configuration in
 `/opt/explorer` against its own [startup rules](#startup-validation); if it
 would refuse to start, the update stops there with the list of problems and
-nothing is changed. It first verifies
-that `/opt/explorer-src`, all of its ancestors and every file inside it are
-root-owned, not group/other-writable and symlink-free, and takes
-`/run/lock/explorer-update.lock` so two updates cannot interleave. Do not run
-bootstrap, update or provision from a checkout writable by the service
-account.
+nothing is changed. It takes `/run/lock/explorer-update.lock` so two updates
+cannot interleave.
 
-1. By default (signed-release mode), `git fetch --force --tags origin` in
-   `/opt/explorer-src`, resolve the latest published release tag (`vYYYY.MM.DD.N`,
-   or the `--tag` requested), refuse a downgrade unless `--allow-downgrade` is
-   passed, print the incoming commits, and confirm. (With `--from-source` /
-   `EXPLORER_FROM_SOURCE=1`, it instead fast-forwards the tracked branch from
-   `origin`.)
+1. Ask GitHub's Releases API for the latest published release (`vYYYY.MM.DD.N`),
+   or take the `--tag` requested. Stop when it is already installed and
+   healthy, refuse one older than `/opt/explorer/.explorer-release` unless
+   `--allow-downgrade` is passed, print a link to the changes, and confirm. When
+   no release is recorded (a binary that was not a signed release), the update
+   says it cannot compare versions and goes on.
 2. Parse `.env.shared` and `.env` as data (never shell source) and check that
    `AUTH_SIGNING_PUBKEY` is present; on a terminal it offers to add it.
 3. Stage the new binary into a root-private staging directory beside
    `/opt/explorer` (not in `/tmp`, so no `tmp_t` SELinux label follows it):
-   in default mode it ensures the pinned `cosign` binary (`cosign.lock`) in
-   `/var/cache/explorer-build/cosign`, downloads and verifies `SHA256SUMS` (+
-   `.sigstore.json`), `release.json` (matching the tag and commit), and
-   `explorer-linux-<arch>` (+ `.sigstore.json`) against the release workflow's
-   Sigstore OIDC identity, and detaches `/opt/explorer-src` at the release
-   commit (preserving any local branch commits). With `--from-source`, it
-   installs `golang` via `dnf` when missing and compiles the binary from
-   `/opt/explorer-src` with `CGO_ENABLED=0 -trimpath -mod=readonly`. Any
-   verification or build failure aborts here; the live install is untouched.
+   ensure the pinned `cosign` in `/var/cache/explorer-build/cosign`, then
+   download and verify `SHA256SUMS` (+ `.sigstore.json`), `release.json` (tag,
+   commit and this architecture's SHA-256) and `explorer-linux-<arch>`
+   (+ `.sigstore.json`) against the release workflow's Sigstore OIDC identity.
+   Any failure aborts here; the live install is untouched.
 4. Hand over to the **new** binary's apply step, so a release's own update
    logic always performs its swap. It snapshots the installed binary, unit,
    tmpfiles rule, CLI and MOTD in a root-private directory, stops the
-   service, installs the binary and revision marker, installs every
+   service, installs the binary and its markers, installs every
    privileged file from the copies compiled into that binary, runs
    `systemd-tmpfiles`, `restorecon` and `daemon-reload`, and starts the
    service.
@@ -835,39 +840,52 @@ release tag with `--allow-downgrade`:
 sudo explorer update --tag v2026.11.07.1 --allow-downgrade
 ```
 
-GitHub Releases retains signed binary artifacts for the newest 20 releases,
-and each host also caches its installed release bundles in
-`/var/cache/explorer-build/cosign/releases/<tag>` so rolling back to the
-previously installed release on that box always works without Go. To roll back
-to an older tag outside the 20-release retention window that is not cached on
-the host, add `--from-source` (which resolves and checks out `--tag`, installs
-`golang` via `dnf` if needed, and compiles that tag from source):
+GitHub Releases keeps the newest 20 releases, and each box also keeps the
+verified bundles it last installed in
+`/var/cache/explorer-build/cosign/releases/<tag>`, so going back to the
+previously installed release works after GitHub has pruned it. A tag that is
+in neither place cannot be installed: revert the change on `main` and let CI
+publish a new release instead.
+
+Boxes never build, so `--from-source` and `EXPLORER_FROM_SOURCE=1` are refused.
+
+**Rolling back to a release from before boxes became binary-only** works with
+the same command and needs no checkout. That release's own `explorer update`
+does want one, so move forward again with the installer instead:
 
 ```bash
-sudo explorer update --tag v2026.11.07.1 --allow-downgrade --from-source
+curl -fsSL https://raw.githubusercontent.com/ElcanoTek/explorer/main/install.sh | sudo bash -s -- --update
 ```
 
-Or check out a specific commit in `/opt/explorer-src` and run `explorer rebuild`
-(which installs the signed release when `HEAD` is at a published or cached
-release tag, and falls back to building from source when `HEAD` is an untagged
-commit or an older tag whose release assets were pruned):
+The same command recovers a box whose `explorer` binary is missing or broken.
+Re-run it, or `sudo explorer rebuild`, at any time: both only ever install a
+verified release.
+
+### Removing what older installs left behind
+
+Installs before the binary-only standard kept a Git checkout in
+`/opt/explorer-src`, and those that built from source also have Go and its
+caches. Nothing uses them any more. `explorer doctor` (`binary-only`) warns
+while any remain and prints the commands:
 
 ```bash
-cd /opt/explorer-src
-git log --oneline -5
-sudo git checkout -B rollback <previous-sha>
-sudo explorer rebuild
+sudo rm -rf /opt/explorer-src
+sudo rm -rf /var/cache/explorer-build/{gopath,mod,go-build}
+sudo dnf remove golang      # unless something else on the box needs it
 ```
+
+If you keep encrypted config bundles in
+`/opt/explorer-src/provision/clients`, move them to
+`/etc/elcano/explorer/clients` first; they are not in Git.
 
 `/opt/explorer/.env` is never touched by an update, a rebuild or a rollback.
 Neither is anything else in `/opt/explorer`: an update replaces only the
-binary and the revision marker, and moves any other entry there (Python-era
+binary and its markers, and moves any other entry there (Python-era
 leftovers included) to `/opt/explorer-preserved/<time>/` first, so the
 directory passes its root-owned layout check without losing it. A rolled-back
 update moves those entries back.
-Rolling back to a commit from before the Go rewrite works the same way:
-`explorer rebuild` sees a checkout without `go.mod` and hands over to that
-commit's own `scripts/update.sh`.
+A rollback to a commit from before the Go rewrite is not possible with
+`explorer update`: those versions were never published as signed releases.
 
 ## Health checks
 
@@ -1095,10 +1113,9 @@ echo y | sudo explorer update
 ```
 
 The Python-era `explorer update` fetches the new commits, sees that
-`scripts/update.sh` changed, and re-runs the new one. By default, that script
-downloads and verifies the latest signed release binary with the pinned
-`cosign` in `cosign.lock` (or, with `--from-source` / `EXPLORER_FROM_SOURCE=1`,
-installs `golang` and compiles from the verified checkout) and hands over to
+`scripts/update.sh` changed, and re-runs the new one. That script runs
+`install.sh --update`, which downloads and verifies the latest signed release
+binary with the pinned `cosign` and hands over to that binary's
 `explorer update`, which swaps it in exactly as above. On top of the normal
 update it:
 
@@ -1114,36 +1131,51 @@ database schema are unchanged, so existing sessions and the access list
 carry over. If the new version fails its health check, the Python install,
 its venv, the bash CLI and the cleanup timer are all restored.
 
-Afterwards, `sudo explorer doctor` should come back clean.
+Afterwards, `sudo explorer doctor` should have one thing left to say: how to
+remove the `/opt/explorer-src` checkout, which nothing uses any more.
 
-## Manual install (without bootstrap.sh)
+## Manual install (without install.sh)
 
-On a non-dnf distribution, reproduce what bootstrap does (Go from your
-distribution or go.dev; `GOTOOLCHAIN=auto` fetches the exact release
-`go.mod` pins):
+On a non-dnf distribution, reproduce what the installer does. Download and
+verify a release by hand, on any machine with `cosign`:
+
+```bash
+tag=vYYYY.MM.DD.N arch=amd64        # or arm64
+base=https://github.com/ElcanoTek/explorer/releases/download/$tag
+for f in SHA256SUMS release.json explorer-linux-$arch; do curl -fsSLO "$base/$f"; done
+for f in SHA256SUMS explorer-linux-$arch; do
+  curl -fsSLO "$base/$f.sigstore.json"
+  cosign verify-blob --bundle "$f.sigstore.json" \
+    --certificate-identity https://github.com/ElcanoTek/explorer/.github/workflows/release.yml@refs/heads/main \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f" || break
+done
+sha256sum --check --ignore-missing SHA256SUMS
+grep '"tag"' release.json           # must name $tag
+```
+
+Only when every check passes, install it. The unit files are in this
+repository under `deploy/systemd/`; take them from the same tag:
 
 ```bash
 sudo useradd --system --home-dir /opt/explorer --shell /usr/sbin/nologin explorer
-sudo git clone https://github.com/ElcanoTek/explorer.git /opt/explorer-src
 sudo install -d -o root -g root -m 0755 /opt/explorer /opt/explorer/bin
 sudo install -d -m 0700 -o explorer -g explorer /var/lib/explorer
-
-cd /opt/explorer-src
-sudo env GOTOOLCHAIN=auto CGO_ENABLED=0 go build -trimpath \
-  -ldflags "-X github.com/ElcanoTek/explorer/internal/version.revision=$(git rev-parse HEAD)" \
-  -o /opt/explorer/bin/explorer ./cmd/explorer
-sudo install -m 0755 /opt/explorer/bin/explorer /usr/local/bin/explorer
+sudo install -m 0755 explorer-linux-$arch /opt/explorer/bin/explorer
+sudo install -m 0755 explorer-linux-$arch /usr/local/bin/explorer
 
 sudo install -o explorer -g explorer -m 0600 /dev/null /opt/explorer/.env
 sudo "$EDITOR" /opt/explorer/.env          # see .env.example
 
-sudo install -m 0644 deploy/systemd/explorer.service /etc/systemd/system/
-sudo install -m 0644 deploy/systemd/explorer.tmpfiles.conf /etc/tmpfiles.d/explorer.conf
+raw=https://raw.githubusercontent.com/ElcanoTek/explorer/$tag/deploy/systemd
+curl -fsSLO "$raw/explorer.service"
+curl -fsSLO "$raw/explorer.tmpfiles.conf"
+sudo install -m 0644 explorer.service /etc/systemd/system/
+sudo install -m 0644 explorer.tmpfiles.conf /etc/tmpfiles.d/explorer.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/explorer.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now explorer.service
 ```
 
-Then front it with a TLS-terminating proxy as above. `explorer update` and
-`explorer bootstrap` assume `dnf` only for package installs; `explorer
-rebuild` works anywhere the trusted-checkout rules hold.
+Then front it with a TLS-terminating proxy as above. `explorer update` works
+from here on any distribution with systemd (its first run records the release);
+only `explorer bootstrap` needs `dnf`.

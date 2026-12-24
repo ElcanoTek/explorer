@@ -14,15 +14,15 @@ import (
 )
 
 // What lives in the app directory, and whose it is. The installer owns
-// exactly two files, the binary and the revision marker (plus the bin
-// directory that holds the binary); the env files belong to the operator
+// exactly three files, the binary, the revision marker and the release record
+// (plus the bin directory that holds the binary); the env files belong to the operator
 // and the service. Everything else, Python-era leftovers included (their
 // names are generic: docs, scripts, bin), may be someone's, so it is never
 // deleted: it is moved aside into PreservedDir.
 var (
 	appEnvEntries = map[string]bool{".env": true, ".env.shared": true}
 	// appOwnedFiles, relative to the app directory.
-	appOwnedFiles = []string{filepath.Join("bin", "explorer"), ".explorer-revision"}
+	appOwnedFiles = []string{filepath.Join("bin", "explorer"), ".explorer-revision", ".explorer-release"}
 )
 
 const appBinDir = "bin"
@@ -73,7 +73,7 @@ func foreignAppEntries(p Paths) ([]string, error) {
 	for _, e := range entries {
 		name := e.Name()
 		switch {
-		case appEnvEntries[name], name == ".explorer-revision" && e.Type().IsRegular():
+		case appEnvEntries[name], (name == ".explorer-revision" || name == ".explorer-release") && e.Type().IsRegular():
 		case name == appBinDir && e.IsDir() && e.Type()&fs.ModeSymlink == 0:
 			inner, err := os.ReadDir(filepath.Join(p.AppDir, appBinDir))
 			if err != nil {

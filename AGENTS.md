@@ -66,13 +66,20 @@ date-partitioned search, ranged header reads, message view, attachments.
 (`deploy/systemd/explorer.service`); every other verb is the operator CLI
 installed at `/usr/local/bin/explorer` (`doctor`, `update`, `rebuild`,
 `access`, `env`, `tls`, `provision`, `bootstrap`, service control).
-`install.sh` → `scripts/bootstrap.sh` verifies the root-owned checkout,
-downloads and verifies the keyless-signed release binary with the pinned
-`cosign` in `cosign.lock` (or compiles from source when `--from-source` is
-passed), and hands over to `explorer bootstrap` (which also removes Cockpit
-and makes SSH key-only); `explorer update` fetches release tags, verifies a
-staged signed release binary (or builds from source with `--from-source`),
-and lets that new binary perform the swap, health check and rollback.
+**Production boxes are binary-only**: a signed CI release, config and state,
+and the files embedded in that binary (`deploy/embed.go`). There is no source
+checkout, no `git` call, and no Go or Node on a box, and nothing there builds
+(`--from-source` is refused). `install.sh` (self-contained: it is piped from
+the network, so it carries the `cosign.lock` pins itself and a test compares
+them) downloads and verifies the keyless-signed release from the public GitHub
+Releases and hands over to `explorer bootstrap` (which also removes Cockpit
+and makes SSH key-only); `explorer update` asks the Releases API for the
+latest tag, refuses a downgrade against the installed release
+(`/opt/explorer/.explorer-release`), verifies the release in staging, and lets
+that new binary perform the swap, health check and rollback.
+`GITHUB_TOKEN`/`GH_TOKEN` are optional and go only to `api.github.com`.
+`scripts/bootstrap.sh` and `scripts/update.sh` are shims over `install.sh`;
+update.sh must keep working because Python-era boxes re-execute it.
 Licensed BSL 1.1; every first-party source file carries the SPDX header
 (CONTRIBUTING.md).
 
@@ -235,11 +242,13 @@ in ElcanoTek/flag, not patched here.
   `centralauth.ValidateClientSettings`), or a restart stops a working service
   for a start that fails. A new load-bearing setting gets a
   rule there and a row in docs/DEPLOYMENT.md "Startup validation".
-- **Install trust boundary**: root owns the checkout, `/opt/explorer`, the
-  binary and the build cache; the service user owns only the dotenv files and
-  `/var/lib/explorer`. Root builds only from a checkout it has verified to be
-  root-owned, non-writable and symlink-free, and installs privileged files
-  only from the binary it just built (they are embedded).
+- **Install trust boundary**: root owns `/opt/explorer`, the binary and the
+  release cache (`/var/cache/explorer-build`); the service user owns only the
+  dotenv files and `/var/lib/explorer`. Root runs only a binary whose
+  signature, checksums, tag, commit and architecture it has just verified, from
+  a private directory whose every ancestor only root can write, and installs
+  privileged files only from the copies embedded in that binary. The commit
+  comes from the signed `release.json`, never from an API answer.
 - Never commit a dotenv file; only `.env.example` is tracked.
 
 ## Dependencies and in-housed code

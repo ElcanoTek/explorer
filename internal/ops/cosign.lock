@@ -3,15 +3,16 @@
 #
 # The cosign build Explorer verifies releases with.
 #
-# One pin, three readers: internal/ops embeds internal/ops/cosign.lock
-# (explorer update), and scripts/lib/release.sh (bootstrap and update.sh)
-# and .github/workflows/release.yml (the signer) read cosign.lock from the
-# checkout. So the signer and every verifier run the same cosign, and the
-# bytes are pinned by digest, not by a tag on GitHub.
+# One pin, three readers: .github/workflows/release.yml (the signer) reads
+# cosign.lock, internal/ops embeds the copy internal/ops/cosign.lock (explorer
+# update and bootstrap), and install.sh (the first binary on a box) repeats the
+# values, since it is piped from the network with no file beside it. A Go test
+# keeps the three equal. So the signer and every verifier run the same cosign,
+# and the bytes are pinned by digest, not by a tag on GitHub.
 #
 # Digests are cosign's own published checksums (cosign_checksums.txt of the
 # release), whose keyless signature was checked against Sigstore's release
-# identity before they were copied here. To bump: replace all three lines from
+# identity before they were copied here. To bump: replace all three lines, here and in both copies, from
 # a newer release's cosign_checksums.txt after verifying it the same way.
 version v3.1.4
 linux/amd64 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa

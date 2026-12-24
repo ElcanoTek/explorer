@@ -7,9 +7,10 @@
 // `version` and `access` and hands every other verb to Run.
 //
 // The install trust boundary is the one the shell tooling enforced: root
-// owns the source checkout, the binary and every file outside the service's
+// owns the binary and every file outside the service's
 // own state, and root never executes or installs anything from a path the
-// service account can write.
+// service account can write. A box holds no source checkout and no build
+// toolchain: every binary installed here is a signed CI release.
 package ops
 
 import (
@@ -65,10 +66,10 @@ SERVICE
 
 UPDATES
   explorer update [--yes]           verify + install the latest signed release + health check
-                                    (--tag vYYYY.MM.DD.N, --allow-downgrade, --from-source;
-                                    also EXPLORER_UPDATE_YES=1; rolls back when unhealthy)
-  explorer rebuild                  reinstall the current checkout (signed release or source;
-                                    no fetch — use after a manual rollback)
+                                    (--tag vYYYY.MM.DD.N, --allow-downgrade; also
+                                    EXPLORER_UPDATE_YES=1; rolls back when unhealthy)
+  explorer rebuild                  verify + reinstall the installed release (repairs the
+                                    binary, unit and CLI; never builds)
   explorer doctor [--json] [--strict]
                                     read-only diagnostics: configuration, service,
                                     readiness, TLS, disk, packages (--check is accepted
@@ -218,7 +219,7 @@ var passthroughNames = map[string]bool{
 	"EXPLORER_BUILD_CACHE": true, "EXPLORER_SYSTEMD_DIR": true, "EXPLORER_TMPFILES_DIR": true,
 	"EXPLORER_CLI_TARGET": true, "EXPLORER_MOTD_TARGET": true, "EXPLORER_UPDATE_LOCK": true,
 	"EXPLORER_HEALTH_URL": true, "EXPLORER_HEALTH_ATTEMPTS": true, "EXPLORER_SERVICE": true,
-	"EXPLORER_CADDYFILE": true, "EXPLORER_CLOUD_DIR": true, "EXPLORER_HOSTS_FILE": true,
+	"EXPLORER_CADDYFILE": true, "EXPLORER_BUNDLES_DIR": true, "EXPLORER_CLOUD_DIR": true, "EXPLORER_HOSTS_FILE": true,
 	"ELCANO_PASSPHRASE_FILE": true,
 	// Signed releases.
 	"EXPLORER_COSIGN_BIN": true, "EXPLORER_COSIGN_CACHE": true, "EXPLORER_COSIGN_URL": true,
@@ -227,8 +228,7 @@ var passthroughNames = map[string]bool{
 	"EXPLORER_RELEASE_COMMIT": true, "EXPLORER_RELEASE_TAG": true,
 	// Update, rebuild and provision switches.
 	"EXPLORER_FROM_SOURCE": true, "EXPLORER_UPDATE_FROM_SOURCE": true, "EXPLORER_UPDATE_TAG": true,
-	"EXPLORER_UPDATE_BRANCH": true, "EXPLORER_UPDATE_YES": true, "EXPLORER_UPDATE_NO_PULL": true,
-	"EXPLORER_UPDATE_ALLOW_DOWNGRADE": true, "EXPLORER_UPDATE_BASE_SHA": true,
+	"EXPLORER_UPDATE_YES": true, "EXPLORER_UPDATE_ALLOW_DOWNGRADE": true, "EXPLORER_UPDATE_RELEASE": true,
 	"EXPLORER_UPDATE_BINARY": true, "EXPLORER_UPDATE_BEFORE": true, "EXPLORER_UPDATE_AFTER": true,
 	"EXPLORER_UPDATE_LOCKED": true, "EXPLORER_PROVISION_CLIENT": true,
 	// Host setup switches.
@@ -253,6 +253,8 @@ var passthroughNames = map[string]bool{
 var withheldSecrets = map[string]bool{
 	"AWS_ACCESS_KEY_ID": true, "AWS_SECRET_ACCESS_KEY": true, "AUTH_CLIENT_SECRET": true,
 	"EXPLORER_SESSION_SECRET": true, "EXPLORER_PROVISION_PASSPHRASE": true,
+	// Optional: releases are public, a token only raises GitHub's rate limit.
+	"GITHUB_TOKEN": true, "GH_TOKEN": true,
 }
 
 // elevate re-executes the current command through sudo when not root.

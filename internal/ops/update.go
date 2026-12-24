@@ -54,46 +54,45 @@ func confirmed(answer string) bool {
 }
 
 type updateOpts struct {
-	noPull, yes    bool
-	fromSource     bool
-	modeExplicit   bool
+	yes            bool
+	rebuild        bool // reinstall the installed release
 	allowDowngrade bool
 	tag            string
-	branch         string
-	baseSHA        string
 }
 
-func fromSourceEnv(env map[string]string) bool {
-	return config.Truthy(env["EXPLORER_FROM_SOURCE"]) || config.Truthy(env["EXPLORER_UPDATE_FROM_SOURCE"])
+// noSourceBuilds is the answer to every request to build on the box.
+const noSourceBuilds = "Explorer installs signed CI releases only and never builds on the box: " +
+	"merge to main, let CI publish the release, then run: explorer update"
+
+// refuseSourceBuildEnv rejects the switches that used to select an on-box
+// build, rather than quietly installing something else than was asked for.
+func refuseSourceBuildEnv() error {
+	for _, name := range []string{"EXPLORER_FROM_SOURCE", "EXPLORER_UPDATE_FROM_SOURCE"} {
+		if config.Truthy(os.Getenv(name)) {
+			return usageError{name + " is set, but " + noSourceBuilds}
+		}
+	}
+	return nil
 }
 
 func parseUpdateArgs(args []string, rebuild bool) (updateOpts, error) {
-	fromSrc := config.Truthy(os.Getenv("EXPLORER_FROM_SOURCE")) || config.Truthy(os.Getenv("EXPLORER_UPDATE_FROM_SOURCE"))
-	_, hasFromSrcEnv := os.LookupEnv("EXPLORER_FROM_SOURCE")
-	_, hasUpdateFromSrcEnv := os.LookupEnv("EXPLORER_UPDATE_FROM_SOURCE")
 	o := updateOpts{
-		noPull:         rebuild || os.Getenv("EXPLORER_UPDATE_NO_PULL") == "1",
 		yes:            rebuild || config.Truthy(os.Getenv("EXPLORER_UPDATE_YES")),
-		fromSource:     fromSrc,
-		modeExplicit:   hasFromSrcEnv || hasUpdateFromSrcEnv,
+		rebuild:        rebuild,
 		allowDowngrade: config.Truthy(os.Getenv("EXPLORER_UPDATE_ALLOW_DOWNGRADE")),
 		tag:            envOr("", "EXPLORER_RELEASE_TAG", "EXPLORER_UPDATE_TAG"),
-		branch:         os.Getenv("EXPLORER_UPDATE_BRANCH"),
-		baseSHA:        os.Getenv("EXPLORER_UPDATE_BASE_SHA"),
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--yes" || a == "-y":
 			o.yes = true
-		case a == "--no-pull":
-			o.noPull = true
 		case a == "--from-source":
-			o.fromSource = true
-			o.modeExplicit = true
-		case a == "--artifact":
-			o.fromSource = false
-			o.modeExplicit = true
+			return o, usageError{noSourceBuilds}
+		case a == "--artifact" || a == "--no-pull":
+			// The signed release is the only mode and there is nothing to pull.
+			// Still accepted: scripts/update.sh of an older checkout passes
+			// --no-pull to the release it verified.
 		case a == "--allow-downgrade":
 			o.allowDowngrade = true
 		case a == "--tag" && i+1 < len(args):
@@ -110,17 +109,15 @@ func parseUpdateArgs(args []string, rebuild bool) (updateOpts, error) {
 				return o, usageError{"--tag requires a release tag (vYYYY.MM.DD.N)"}
 			}
 		default:
-			return o, usageError{"unknown update flag: " + a + " (try: explorer update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source])"}
+			return o, usageError{"unknown update flag: " + a + " (try: explorer update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade])"}
 		}
 	}
-	return o, nil
+	return o, refuseSourceBuildEnv()
 }
 
-// runUpdate is phase one of an update: verify the checkout, resolve the
-// target release (or fast-forward source when --from-source is set), verify
-// or build the new binary into staging, and hand the swap to that new binary
-// (runApply), so the new release's own install logic always performs the
-// install.
+// runUpdate is phase one of an update: choose the release, download and
+// verify it into staging, and hand the swap to that new binary (runApply), so
+// the new release's own install logic always performs the install.
 func runUpdate(ctx context.Context, u *ui, r Runner, p Paths, rebuild bool, args []string, stdin io.Reader) error {
 	o, err := parseUpdateArgs(args, rebuild)
 	if err != nil {
@@ -129,14 +126,8 @@ func runUpdate(ctx context.Context, u *ui, r Runner, p Paths, rebuild bool, args
 	if os.Geteuid() != 0 {
 		return errors.New("run as root: sudo explorer update")
 	}
-	if fi, err := os.Lstat(filepath.Join(p.SrcDir, ".git")); err != nil || fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("no real source checkout at %s", p.SrcDir)
-	}
 	if fi, err := os.Lstat(p.AppDir); err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("no existing install at %s (run scripts/bootstrap.sh)", p.AppDir)
-	}
-	if err := RequireTrusted(p.SrcDir); err != nil {
-		return fmt.Errorf("%s is not safe for root-run updates: %w", p.SrcDir, err)
+		return fmt.Errorf("no existing install at %s (run install.sh)", p.AppDir)
 	}
 	lock, err := acquireLock(p.LockFile)
 	if err != nil {
@@ -144,123 +135,12 @@ func runUpdate(ctx context.Context, u *ui, r Runner, p Paths, rebuild bool, args
 	}
 	defer lock.Close()
 
-	u.stepf("1/4  Fetching latest")
-	before, err := gitOut(ctx, r, p.SrcDir, "rev-parse", "HEAD")
-	if err != nil {
+	u.stepf("1/4  Finding the signed release")
+	cur := readInstalledRelease(p)
+	target, install, err := chooseRelease(ctx, u, p, o, cur, stdin)
+	if err != nil || !install {
 		return err
 	}
-	autoRebuildTag := false
-	if rebuild && !o.modeExplicit && o.tag == "" {
-		if t, ok := releaseTagAt(ctx, r, p.SrcDir, before); ok {
-			o.tag = t.String()
-			autoRebuildTag = true
-		} else {
-			o.fromSource = true
-		}
-	}
-	if !o.fromSource {
-		err := runSignedReleaseUpdate(ctx, u, r, p, lock, o, before, stdin)
-		if err != nil && autoRebuildTag && errors.Is(err, ErrReleaseAssetsNotFound) {
-			u.warnf("signed release assets for %s were pruned; falling back to --from-source", o.tag)
-			o.fromSource = true
-			o.tag = ""
-		} else {
-			return err
-		}
-	}
-
-	before, after, err := resolveSourceTarget(ctx, u, r, p, o, before, stdin)
-	if err != nil || after == "" {
-		return err
-	}
-
-	if !exists(filepath.Join(p.SrcDir, "go.mod")) {
-		// A rollback to a commit from before the Go rewrite: that tree's own
-		// update script knows how to install it.
-		u.warnf("%s predates the Go rewrite — handing over to its scripts/update.sh", short(after))
-		env := append(os.Environ(), "EXPLORER_UPDATE_NO_PULL=1", "EXPLORER_UPDATE_YES=1", "EXPLORER_UPDATE_BASE_SHA="+before, "SRC_DIR="+p.SrcDir, "APP_DIR="+p.AppDir)
-		_ = lock.Close()
-		if code := r.Interactive(ctx, Cmd{Name: "bash", Args: []string{filepath.Join(p.SrcDir, "scripts/update.sh")}, Env: env}); code != 0 {
-			return exitCodeError{code}
-		}
-		return nil
-	}
-
-	if err := ensureAuthPubkey(u, p, stdin); err != nil {
-		return err
-	}
-
-	u.stepf("2/4  Building the new binary in staging")
-	staging, err := newStaging(p, ".explorer-build.")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(staging)
-	staged := filepath.Join(staging, "explorer")
-	if err := buildBinary(ctx, u, r, p, p.SrcDir, staged, after); err != nil {
-		return fmt.Errorf("%w\nbuild failed — the installed service was not changed", err)
-	}
-	u.okf("staged build ready")
-
-	env := append(os.Environ(), p.Env()...)
-	env = append(env, "EXPLORER_UPDATE_BINARY="+staged, "EXPLORER_UPDATE_BEFORE="+before,
-		"EXPLORER_UPDATE_AFTER="+after, "EXPLORER_UPDATE_LOCKED=1")
-	if code := r.Interactive(ctx, Cmd{Name: staged, Args: []string{applyVerb}, Env: env}); code != 0 {
-		return exitCodeError{code}
-	}
-	removeInstalledRelease(p)
-	return nil
-}
-
-func resolveSourceTarget(ctx context.Context, u *ui, r Runner, p Paths, o updateOpts, before string, stdin io.Reader) (string, string, error) {
-	after := before
-	switch {
-	case o.tag != "":
-		headSHA := before
-		if o.noPull && o.baseSHA != "" {
-			before = o.baseSHA
-		}
-		curTagStr := ""
-		if curTag, ok := releaseTagAt(ctx, r, p.SrcDir, before); ok {
-			curTagStr = curTag.String()
-		}
-		_, resolved, err := resolveReleaseTarget(ctx, u, r, p, o, before, headSHA, curTagStr, stdin)
-		if err != nil || resolved == "" {
-			return before, resolved, err
-		}
-		after = resolved
-		if !o.noPull || headSHA != after {
-			if err := checkoutReleaseCommit(ctx, r, p.SrcDir, after); err != nil {
-				return before, "", err
-			}
-		}
-		return before, after, nil
-	case o.noPull:
-		if o.baseSHA != "" {
-			before = o.baseSHA
-		}
-		u.okf("rebuild-only mode — skipping fetch, building %s", short(after))
-		return before, after, nil
-	default:
-		resolved, err := fetchAndMerge(ctx, u, r, p, o, before, stdin)
-		return before, resolved, err
-	}
-}
-
-func runSignedReleaseUpdate(ctx context.Context, u *ui, r Runner, p Paths, lock *os.File, o updateOpts, before string, stdin io.Reader) error {
-	headSHA := before
-	if o.noPull && o.baseSHA != "" {
-		before = o.baseSHA
-	}
-	curTagStr := ""
-	if curTag, ok := releaseTagAt(ctx, r, p.SrcDir, before); ok {
-		curTagStr = curTag.String()
-	}
-	targetTag, after, err := resolveReleaseTarget(ctx, u, r, p, o, before, headSHA, curTagStr, stdin)
-	if err != nil || after == "" {
-		return err
-	}
-
 	if err := ensureAuthPubkey(u, p, stdin); err != nil {
 		return err
 	}
@@ -272,194 +152,174 @@ func runSignedReleaseUpdate(ctx context.Context, u *ui, r Runner, p Paths, lock 
 	}
 	defer os.RemoveAll(staging)
 	staged := filepath.Join(staging, "explorer")
-	if err := stageSignedRelease(ctx, p, targetTag, after, curTagStr, o.allowDowngrade, staging, staged); err != nil {
+	commit, err := stageSignedRelease(ctx, p, target, pinnedCommit(target, cur), cur.tagString(), o.allowDowngrade, staging, staged)
+	if err != nil {
 		return fmt.Errorf("%w\nrelease verification failed — the installed service was not changed", err)
 	}
-	u.okf("verified signed release %s (%s)", targetTag, short(after))
+	u.okf("verified signed release %s (%s)", target, short(commit))
 
-	if !o.noPull || headSHA != after {
-		if err := checkoutReleaseCommit(ctx, r, p.SrcDir, after); err != nil {
-			return err
-		}
-	}
-	if !exists(filepath.Join(p.SrcDir, "go.mod")) {
-		u.warnf("%s predates the Go rewrite — handing over to its scripts/update.sh", short(after))
-		env := append(os.Environ(), "EXPLORER_UPDATE_NO_PULL=1", "EXPLORER_UPDATE_YES=1", "EXPLORER_UPDATE_BASE_SHA="+before, "SRC_DIR="+p.SrcDir, "APP_DIR="+p.AppDir)
-		_ = lock.Close()
-		if code := r.Interactive(ctx, Cmd{Name: "bash", Args: []string{filepath.Join(p.SrcDir, "scripts/update.sh")}, Env: env}); code != 0 {
-			return exitCodeError{code}
-		}
-		return nil
-	}
-
+	before, _ := readMarker(p.RevisionFile())
 	env := append(os.Environ(), p.Env()...)
 	env = append(env, "EXPLORER_UPDATE_BINARY="+staged, "EXPLORER_UPDATE_BEFORE="+before,
-		"EXPLORER_UPDATE_AFTER="+after, "EXPLORER_UPDATE_LOCKED=1")
+		"EXPLORER_UPDATE_AFTER="+commit, "EXPLORER_UPDATE_RELEASE="+target.String(), "EXPLORER_UPDATE_LOCKED=1",
+		// A rollback to a release from before the binary-only standard: its
+		// layout check wants a root-owned source tree at EXPLORER_SRC_DIR and
+		// would roll the swap back without one. The staging directory passes.
+		"EXPLORER_SRC_DIR="+staging)
 	if code := r.Interactive(ctx, Cmd{Name: staged, Args: []string{applyVerb}, Env: env}); code != 0 {
 		return exitCodeError{code}
 	}
-	_ = writeInstalledRelease(p, targetTag, after, p.BinPath())
+	if _, recorded := readMarker(p.ReleaseFile()); !recorded {
+		// Such a release does not write the record either; keep it here so
+		// the next update still knows what is installed.
+		if err := writeInstalledRelease(p, target, commit); err != nil {
+			u.warnf("could not record the installed release: %v", err)
+		}
+		u.warnf("%s predates binary-only updates: its own `explorer update` wants a source checkout.", target)
+		u.warnf("  To move forward again: curl -fsSL %s | sudo bash -s -- --update", installScriptURL)
+	}
 	return nil
 }
 
-func writeInstalledRelease(p Paths, tag Tag, commit, binPath string) error {
-	sum, err := fileSHA256(binPath)
-	if err != nil {
-		return err
+const installScriptURL = "https://raw.githubusercontent.com/" + ReleaseRepository + "/main/install.sh"
+
+// installedRelease is the record of the signed release on this box.
+type installedRelease struct {
+	tag            Tag
+	commit, sha256 string
+}
+
+// tagString is the installed tag, or "" when no signed release is recorded.
+func (i *installedRelease) tagString() string {
+	if i == nil {
+		return ""
 	}
-	if err := EnsurePrivateDir(p.CosignCacheDir()); err != nil {
+	return i.tag.String()
+}
+
+func parseInstalledRelease(text string) *installedRelease {
+	f := strings.Fields(text)
+	if len(f) != 3 || len(f[1]) != 40 || !validRevision(f[1]) || len(f[2]) != 64 {
+		return nil
+	}
+	tag, err := ParseTag(f[0])
+	if err != nil {
+		return nil
+	}
+	return &installedRelease{tag: tag, commit: f[1], sha256: f[2]}
+}
+
+// readInstalledRelease returns the recorded signed release, or nil when none
+// is known. A record that contradicts the revision marker is stale (something
+// else was installed since) and does not count.
+func readInstalledRelease(p Paths) *installedRelease {
+	revision, haveRevision := readMarker(p.RevisionFile())
+	if text, ok := readMarker(p.ReleaseFile()); ok {
+		if rec := parseInstalledRelease(text); rec != nil && (!haveRevision || rec.commit == revision) {
+			return rec
+		}
+	}
+	raw, err := os.ReadFile(p.legacyReleaseReceipt())
+	if err != nil {
+		return nil
+	}
+	if rec := parseInstalledRelease(string(raw)); rec != nil && haveRevision && rec.commit == revision {
+		return rec
+	}
+	return nil
+}
+
+// writeInstalledRelease records the release whose binary is at BinPath.
+func writeInstalledRelease(p Paths, tag Tag, commit string) error {
+	sum, err := fileSHA256(p.BinPath())
+	if err != nil {
 		return err
 	}
 	line := fmt.Sprintf("%s %s %s\n", tag, strings.ToLower(commit), sum)
-	return writeFileAtomic(p.InstalledReleaseReceipt(), []byte(line), 0o600, -1, -1)
+	return writeFileAtomic(p.ReleaseFile(), []byte(line), 0o644, int(trustedUID), int(trustedUID))
 }
 
-func removeInstalledRelease(p Paths) {
-	_ = os.Remove(p.InstalledReleaseReceipt())
-}
-
-func releaseBinaryMatches(p Paths, tag Tag, commit string) bool {
-	raw, err := os.ReadFile(p.InstalledReleaseReceipt())
-	if err != nil {
+// releaseBinaryMatches reports whether the installed binary is, byte for
+// byte, the one the record names.
+func releaseBinaryMatches(p Paths, rec *installedRelease) bool {
+	if rec == nil {
 		return false
 	}
-	fields := strings.Fields(string(raw))
-	if len(fields) != 3 || fields[0] != tag.String() || !strings.EqualFold(fields[1], commit) || len(fields[2]) != 64 {
-		return false
-	}
-	gotSHA, err := fileSHA256(p.BinPath())
-	return err == nil && strings.EqualFold(gotSHA, fields[2])
+	got, err := fileSHA256(p.BinPath())
+	return err == nil && got == rec.sha256
 }
 
-func releaseTagAt(ctx context.Context, r Runner, srcDir, rev string) (Tag, bool) {
-	return bestReleaseTagFromGit(ctx, r, srcDir, "tag", "--points-at", rev)
+// pinnedCommit is the commit target must be, when that is already known: the
+// operator's EXPLORER_RELEASE_COMMIT, or the installed commit when the
+// installed tag is reinstalled (a published tag never moves).
+func pinnedCommit(target Tag, cur *installedRelease) string {
+	if c := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_COMMIT")); c != "" {
+		return c
+	}
+	if cur != nil && cur.tag == target {
+		return cur.commit
+	}
+	return ""
 }
 
-func newestMergedReleaseTag(ctx context.Context, r Runner, srcDir, rev string) (Tag, bool) {
-	return bestReleaseTagFromGit(ctx, r, srcDir, "tag", "--merged", rev, "--list", "v*")
-}
-
-func bestReleaseTagFromGit(ctx context.Context, r Runner, srcDir string, args ...string) (Tag, bool) {
-	if len(args) == 0 || args[len(args)-1] == "" {
-		return Tag{}, false
-	}
-	out, err := gitOut(ctx, r, srcDir, args...)
-	if err != nil || out == "" {
-		return Tag{}, false
-	}
-	var best Tag
-	found := false
-	for _, line := range strings.Split(out, "\n") {
-		t, err := ParseTag(line)
-		if err != nil {
-			continue
-		}
-		if !found || t.Compare(best) > 0 {
-			best = t
-			found = true
-		}
-	}
-	return best, found
-}
-
-func resolveReleaseTarget(ctx context.Context, u *ui, r Runner, p Paths, o updateOpts, before, headSHA, curTagStr string, stdin io.Reader) (Tag, string, error) {
-	if !o.noPull {
-		if _, err := gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "--force", "--tags", "origin"); err != nil {
-			return Tag{}, "", err
-		}
-		_, _ = gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "origin", "main")
-	}
-
-	var targetTag Tag
-	var err error
+// chooseRelease resolves the release to install and confirms it. install is
+// false when the box is already on it and healthy.
+func chooseRelease(ctx context.Context, u *ui, p Paths, o updateOpts, cur *installedRelease, stdin io.Reader) (target Tag, install bool, err error) {
+	staged := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_STAGING"))
 	switch {
 	case o.tag != "":
-		targetTag, err = ParseTag(o.tag)
-		if err != nil {
-			return Tag{}, "", err
-		}
-	case o.noPull:
-		var ok bool
-		if o.baseSHA == "" {
-			targetTag, ok = releaseTagAt(ctx, r, p.SrcDir, headSHA)
-		}
-		if !ok {
-			_, _ = gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "--force", "--tags", "origin")
-			var lerr error
-			targetTag, lerr = NewDownloader().LatestTag(ctx)
-			if lerr != nil {
-				return Tag{}, "", fmt.Errorf("HEAD (%s) is not at a release tag (pass --tag vYYYY.MM.DD.N or --from-source)", short(headSHA))
-			}
-		}
+		target, err = ParseTag(o.tag)
+	case o.rebuild && cur == nil:
+		err = errors.New("no signed release is recorded as installed, so there is nothing to reinstall — run: explorer update")
+	case o.rebuild:
+		target = cur.tag
+	case staged != "":
+		target, err = stagedReleaseTag(staged)
 	default:
-		targetTag, err = NewDownloader().LatestTag(ctx)
-		if err != nil {
-			return Tag{}, "", fmt.Errorf("resolve latest release tag: %w", err)
+		if target, err = NewDownloader().LatestTag(ctx); err != nil {
+			err = fmt.Errorf("resolve latest release tag: %w", err)
 		}
 	}
-
-	tagRef := "refs/tags/" + targetTag.String()
-	after, err := gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
 	if err != nil {
-		if _, ferr := gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "--force", "origin", tagRef+":"+tagRef); ferr == nil {
-			after, err = gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
-		}
-	}
-	if err != nil || after == "" {
-		return Tag{}, "", fmt.Errorf("release tag %s was not found in %s", targetTag, p.SrcDir)
-	}
-	if envCommit := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_COMMIT")); envCommit != "" && !strings.EqualFold(envCommit, after) {
-		return Tag{}, "", fmt.Errorf("EXPLORER_RELEASE_COMMIT %s does not match tag %s (%s)", envCommit, targetTag, after)
+		return Tag{}, false, err
 	}
 
-	isDowngrade := false
-	if cur, ok := ParseVersion(curTagStr); ok && targetTag.Compare(cur) < 0 {
-		isDowngrade = true
-	} else if before != "" && before != after && git(ctx, r, p.SrcDir, "merge-base", "--is-ancestor", after, before).Code == 0 {
-		isDowngrade = true
-	}
-	if isDowngrade && !o.allowDowngrade {
-		if curTagStr != "" {
-			return Tag{}, "", fmt.Errorf("%w: %s is older than the installed %s (pass --allow-downgrade to roll back on purpose)", ErrDowngrade, targetTag, curTagStr)
+	switch {
+	case cur == nil:
+		u.warnf("the installed version is not a recorded signed release, so whether %s is newer cannot be checked", target)
+	case target.Compare(cur.tag) < 0 && !o.allowDowngrade:
+		return Tag{}, false, downgradeError(target, cur.tag)
+	case target == cur.tag:
+		if !o.rebuild && layoutCheck(p) == nil && revisionMatches(p, cur.commit) && releaseBinaryMatches(p, cur) {
+			u.okf("already on %s (%s); installed layout is healthy", target, short(cur.commit))
+			return target, false, nil
 		}
-		return Tag{}, "", fmt.Errorf("%w: %s (%s) is older than the installed commit %s (pass --allow-downgrade to roll back on purpose)", ErrDowngrade, targetTag, short(after), short(before))
+		if !o.rebuild {
+			u.warnf("%s is installed, but its binary or layout is not as released; reinstalling it", target)
+		}
+		return target, true, nil
 	}
 
-	if o.noPull {
-		u.okf("signed release mode — target %s (%s)", targetTag, short(after))
-		return targetTag, after, nil
-	}
-
-	if before == after {
-		if layoutCheck(p) == nil && revisionMatches(p, after) && (o.fromSource || releaseBinaryMatches(p, targetTag, after)) {
-			u.okf("already on %s (%s); installed layout is healthy", targetTag, short(after))
-			return Tag{}, "", nil
+	from := "an unrecorded version"
+	if cur != nil {
+		from = cur.tag.String()
+		older, newer := cur.tag, target
+		if target.Compare(cur.tag) < 0 {
+			older, newer = target, cur.tag
 		}
-		u.warnf("source is current (%s), but the installed binary or layout is not the verified release; reinstalling it", targetTag)
-		return targetTag, after, nil
+		u.infof("changes: https://github.com/%s/compare/%s...%s", ReleaseRepository, older, newer)
 	}
-
-	logRange := before + ".." + after
-	if isDowngrade {
-		logRange = after + ".." + before
-	}
-	log, _ := gitOut(ctx, r, p.SrcDir, "--no-pager", "log", "--oneline", "--no-decorate", logRange)
-	u.sayf("")
-	u.sayf("%s", u.dim("  commits ("+logRange+"):"))
-	for _, line := range strings.Split(log, "\n") {
-		if line != "" {
-			u.sayf("    %s", line)
-		}
-	}
-	u.sayf("")
 	if !o.yes {
-		count, _ := gitOut(ctx, r, p.SrcDir, "rev-list", "--count", logRange)
-		fmt.Fprintf(u.out, "? Install release %s (%s commits — %s → %s)? (y/N) ", u.bold(targetTag.String()), u.bold(count), short(before), short(after))
+		fmt.Fprintf(u.out, "? Install release %s (now: %s)? (y/N) ", u.bold(target.String()), from)
 		if !confirmed(readLine(stdin)) {
-			return Tag{}, "", errors.New("cancelled")
+			return Tag{}, false, errors.New("cancelled")
 		}
 	}
-	return targetTag, after, nil
+	return target, true, nil
+}
+
+func downgradeError(target, current Tag) error {
+	return fmt.Errorf("%w: %s is older than the installed %s (pass --allow-downgrade to roll back on purpose)", ErrDowngrade, target, current)
 }
 
 var newReleaseVerifier = func(ctx context.Context, dl *Downloader, p Paths, arch string) (Verifier, error) {
@@ -470,28 +330,38 @@ var newReleaseVerifier = func(ctx context.Context, dl *Downloader, p Paths, arch
 	return &Cosign{Bin: cosignBin, Policy: ExplorerPolicy()}, nil
 }
 
-func stageSignedRelease(ctx context.Context, p Paths, targetTag Tag, commit, currentTag string, allowDowngrade bool, stagingDir, dstBinary string) error {
+// stageSignedRelease puts targetTag's verified binary at dstBinary and returns
+// the commit its signed release.json names. commit, when not empty, is the
+// only commit accepted.
+func stageSignedRelease(ctx context.Context, p Paths, targetTag Tag, commit, currentTag string, allowDowngrade bool, stagingDir, dstBinary string) (string, error) {
 	dl := NewDownloader()
 	arch := HostArch()
 	verifier, err := newReleaseVerifier(ctx, dl, p, arch)
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	if preStaged := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_STAGING")); preStaged != "" {
-		if cur, ok := ParseVersion(currentTag); ok && !allowDowngrade && targetTag.Compare(cur) < 0 {
-			return fmt.Errorf("%w: %s is older than the installed %s (pass --allow-downgrade to roll back on purpose)", ErrDowngrade, targetTag, cur)
-		}
-		rel, err := LoadVerifiedRelease(ctx, verifier, preStaged, targetTag, arch, commit)
+	// fromDir re-verifies a release already on disk and copies its binary out.
+	fromDir := func(dir string) (*Fetched, error) {
+		rel, err := LoadVerifiedRelease(ctx, verifier, dir, targetTag, arch, commit)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer rel.BinaryFile.Close()
-		CacheReleaseBundle(p.ReleaseCacheDir(), targetTag, currentTag, preStaged, arch, rel.BinarySHA256)
 		if err := copyFromFD(rel.BinaryFile, dstBinary, rel.BinarySHA256); err != nil {
-			return err
+			return nil, err
 		}
-		return os.Chmod(dstBinary, 0o755) //nolint:gosec // G302: staged binary is executed for __apply-update.
+		return rel, os.Chmod(dstBinary, 0o755) //nolint:gosec // G302: staged binary is executed for __apply-update.
+	}
+	if preStaged := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_STAGING")); preStaged != "" {
+		if cur, ok := ParseVersion(currentTag); ok && !allowDowngrade && targetTag.Compare(cur) < 0 {
+			return "", downgradeError(targetTag, cur)
+		}
+		rel, err := fromDir(preStaged)
+		if err != nil {
+			return "", err
+		}
+		CacheReleaseBundle(p.ReleaseCacheDir(), targetTag, currentTag, preStaged, arch, rel.BinarySHA256)
+		return rel.Manifest.Commit, nil
 	}
 
 	relDir := filepath.Join(stagingDir, "release")
@@ -503,33 +373,16 @@ func stageSignedRelease(ctx context.Context, p Paths, targetTag Tag, commit, cur
 		AllowDowngrade: allowDowngrade,
 		Commit:         commit,
 	})
-	if err != nil {
-		if errors.Is(err, ErrReleaseAssetsNotFound) {
-			cachedDir := filepath.Join(p.ReleaseCacheDir(), targetTag.String())
-			if cachedRel, cerr := LoadVerifiedRelease(ctx, verifier, cachedDir, targetTag, arch, commit); cerr == nil {
-				defer cachedRel.BinaryFile.Close()
-				if err := copyFromFD(cachedRel.BinaryFile, dstBinary, cachedRel.BinarySHA256); err != nil {
-					return err
-				}
-				return os.Chmod(dstBinary, 0o755) //nolint:gosec // G302: staged binary is executed for __apply-update.
-			}
+	if errors.Is(err, ErrReleaseAssetsNotFound) {
+		if cached, cerr := fromDir(filepath.Join(p.ReleaseCacheDir(), targetTag.String())); cerr == nil {
+			return cached.Manifest.Commit, nil
 		}
-		return err
+	}
+	if err != nil {
+		return "", err
 	}
 	CacheReleaseBundle(p.ReleaseCacheDir(), targetTag, currentTag, relDir, arch, rel.BinarySHA256)
-	return os.Rename(rel.Binary, dstBinary)
-}
-
-var checkTrustedCheckout = RequireTrusted
-
-func checkoutReleaseCommit(ctx context.Context, r Runner, srcDir, commit string) error {
-	if _, err := gitOut(ctx, r, srcDir, "checkout", "--detach", "--quiet", commit); err != nil {
-		return err
-	}
-	if err := checkTrustedCheckout(srcDir); err != nil {
-		return fmt.Errorf("the updated checkout violates the root ownership policy: %w", err)
-	}
-	return nil
+	return rel.Manifest.Commit, os.Rename(rel.Binary, dstBinary)
 }
 
 func short(sha string) string {
@@ -537,75 +390,6 @@ func short(sha string) string {
 		return sha[:12]
 	}
 	return sha
-}
-
-// fetchAndMerge fetches origin and fast-forwards the target branch. It
-// returns "" (and nil) when there is nothing to do.
-func fetchAndMerge(ctx context.Context, u *ui, r Runner, p Paths, o updateOpts, before string, stdin io.Reader) (string, error) {
-	if _, err := gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "origin"); err != nil {
-		return "", err
-	}
-	current, _ := gitOut(ctx, r, p.SrcDir, "symbolic-ref", "--quiet", "--short", "HEAD")
-	target := o.branch
-	switch {
-	case target != "":
-	case current != "":
-		target = current
-	default:
-		head, _ := gitOut(ctx, r, p.SrcDir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
-		target = strings.TrimPrefix(head, "origin/")
-		if target == "" {
-			return "", errors.New("detached checkout has no origin/HEAD; set EXPLORER_UPDATE_BRANCH")
-		}
-		u.warnf("HEAD is detached — defaulting to '%s'", target)
-	}
-	if _, err := gitOut(ctx, r, p.SrcDir, "check-ref-format", "--branch", target); err != nil {
-		return "", fmt.Errorf("invalid update branch: %s", target)
-	}
-	ref := "refs/remotes/origin/" + target
-	if res := git(ctx, r, p.SrcDir, "show-ref", "--quiet", "--verify", ref); res.Code != 0 {
-		return "", fmt.Errorf("origin has no branch named %s", target)
-	}
-	after, err := gitOut(ctx, r, p.SrcDir, "rev-parse", ref+"^{commit}")
-	if err != nil {
-		return "", err
-	}
-	if before == after {
-		if layoutCheck(p) == nil && revisionMatches(p, after) {
-			u.okf("already on %s; installed layout is healthy", short(after))
-			return "", nil
-		}
-		u.warnf("source is current, but the installed layout is legacy or unhealthy; rebuilding it")
-		return after, nil
-	}
-	log, _ := gitOut(ctx, r, p.SrcDir, "--no-pager", "log", "--oneline", "--no-decorate", before+".."+after)
-	u.sayf("")
-	u.sayf("%s", u.dim("  incoming commits:"))
-	for _, line := range strings.Split(log, "\n") {
-		u.sayf("    %s", line)
-	}
-	u.sayf("")
-	if !o.yes {
-		count, _ := gitOut(ctx, r, p.SrcDir, "rev-list", "--count", before+".."+after)
-		fmt.Fprintf(u.out, "? Apply %s commits — %s..%s? (y/N) ", u.bold(count), short(before), short(after))
-		if !confirmed(readLine(stdin)) {
-			return "", errors.New("cancelled")
-		}
-	}
-	if git(ctx, r, p.SrcDir, "show-ref", "--quiet", "--verify", "refs/heads/"+target).Code == 0 {
-		if _, err := gitOut(ctx, r, p.SrcDir, "checkout", "--quiet", target); err != nil {
-			return "", err
-		}
-		if _, err := gitOut(ctx, r, p.SrcDir, "merge", "--ff-only", ref); err != nil {
-			return "", fmt.Errorf("%s has diverged from origin/%s", target, target)
-		}
-	} else if _, err := gitOut(ctx, r, p.SrcDir, "checkout", "--quiet", "-b", target, ref); err != nil {
-		return "", err
-	}
-	if err := RequireTrusted(p.SrcDir); err != nil {
-		return "", fmt.Errorf("the updated checkout violates the root ownership policy: %w", err)
-	}
-	return after, nil
 }
 
 // ensureAuthPubkey reads the dotenv files as inert data (never sourced or
@@ -674,13 +458,18 @@ func runApply(ctx context.Context, u *ui, r Runner, p Paths) error {
 		binary: os.Getenv("EXPLORER_UPDATE_BINARY"),
 		before: os.Getenv("EXPLORER_UPDATE_BEFORE"),
 		after:  os.Getenv("EXPLORER_UPDATE_AFTER"),
+		tag:    os.Getenv("EXPLORER_UPDATE_RELEASE"),
 		locked: os.Getenv("EXPLORER_UPDATE_LOCKED") == "1",
 	})
 }
 
 type applyInput struct {
 	binary, before, after string
-	locked                bool
+	// tag is the release being installed. Empty when an updater from before
+	// the binary-only standard drives the update: it knows the tag but does
+	// not pass it, and records it in legacyReleaseReceipt itself.
+	tag    string
+	locked bool
 }
 
 func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (err error) {
@@ -724,6 +513,7 @@ func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (
 		return errors.New("update stopped: the configuration would be refused by the new version")
 	}
 
+	previous := readInstalledRelease(p)
 	backup, err := newStaging(p, ".explorer-backup.")
 	if err != nil {
 		return err
@@ -736,8 +526,8 @@ func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (
 	timerWasEnabled := r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"is-enabled", "--quiet", "explorer-attachment-cleanup.timer"}, Timeout: 30 * time.Second}).Code == 0 &&
 		exists(p.legacyUnits()[0])
 	// Everything Explorer does not own goes to PreservedDir first (and comes
-	// back on a rollback): the swap below touches only the binary and the
-	// revision marker, and nothing else in the app directory is deleted.
+	// back on a rollback): the swap below touches only the binary and its
+	// two markers, and nothing else in the app directory is deleted.
 	preserved, err := preserveAndReport(u, p)
 	if err != nil {
 		_ = os.RemoveAll(backup)
@@ -764,7 +554,7 @@ func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (
 	if err != nil {
 		return err
 	}
-	if err = installApp(p, acct, in.binary, in.after); err != nil {
+	if err = installApp(p, acct, in.binary, in.after, in.tag); err != nil {
 		return err
 	}
 	if err = installSystemFiles(ctx, u, r, p, in.binary); err != nil {
@@ -789,14 +579,26 @@ func applyUpdate(ctx context.Context, u *ui, r Runner, p Paths, in applyInput) (
 
 	u.sayf("")
 	u.sayf("%s", u.paint("\033[0;32m", "═══════════════════════════════════════════════"))
-	u.sayf("%s", u.bold(fmt.Sprintf(" ✓ Updated %s → %s", short(in.before), short(in.after))))
+	u.sayf("%s", u.bold(fmt.Sprintf(" ✓ Updated %s → %s", releaseName(previous.tagString(), in.before), releaseName(in.tag, in.after))))
 	u.sayf("%s", u.paint("\033[0;32m", "═══════════════════════════════════════════════"))
 	u.sayf("")
 	u.sayf("  Logs:      %s", u.dim("explorer logs"))
-	if in.before != "" && in.before != in.after {
-		u.sayf("  Roll back: %s", u.dim(fmt.Sprintf("cd %s && sudo git checkout -B rollback %s && sudo explorer rebuild", p.SrcDir, in.before)))
+	if previous != nil && previous.commit != in.after {
+		u.sayf("  Roll back: %s", u.dim(fmt.Sprintf("sudo explorer update --tag %s --allow-downgrade", previous.tag)))
 	}
 	return nil
+}
+
+// releaseName is how a version is shown: its tag, or its commit when no tag
+// is known.
+func releaseName(tag, commit string) string {
+	switch {
+	case tag != "":
+		return tag
+	case commit != "":
+		return short(commit)
+	}
+	return "(unknown)"
 }
 
 func systemTargets(p Paths) []string {
@@ -838,8 +640,8 @@ type ownedSwap struct {
 	existed, moved map[string]bool
 }
 
-// moveOwnedFiles moves the installer's own files (the binary and the
-// revision marker) into dst, a rename on the same filesystem. Nothing else
+// moveOwnedFiles moves the installer's own files (the binary, the
+// revision marker and the release record) into dst, a rename on the same filesystem. Nothing else
 // in the app directory is touched.
 func moveOwnedFiles(p Paths, dst string) (*ownedSwap, error) {
 	s := &ownedSwap{existed: map[string]bool{}, moved: map[string]bool{}}
