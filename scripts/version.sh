@@ -41,8 +41,8 @@
 #             first (numeric per field, so .10 sorts after .9). Used by
 #             release.yml to decide which superseded release objects to prune.
 #
-# Kept in POSIX-ish bash with no dependency beyond git so bootstrap.sh,
-# update.sh, the Makefile and CI can all call it.
+# Kept in POSIX-ish bash with no dependency beyond git so CI and a developer's
+# clone can both call it. It never runs on a production box.
 
 set -euo pipefail
 

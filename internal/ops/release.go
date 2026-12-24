@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -507,25 +508,55 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &he) && he.Status == http.StatusNotFound
 }
 
-// LatestTag queries the GitHub API for the newest published release tag.
-func (d *Downloader) LatestTag(ctx context.Context) (Tag, error) {
-	url := DefaultReleaseLatestURL
-	if v := os.Getenv("EXPLORER_RELEASE_LATEST_URL"); v != "" {
-		url = v
+// githubToken is the token to send to url: GITHUB_TOKEN or GH_TOKEN, and only
+// to GitHub's own API over HTTPS. The repository is public, so a token is
+// never needed; it only raises GitHub's rate limit.
+func githubToken(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host != "api.github.com" {
+		return ""
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil) //nolint:gosec // G704: operator-configured release endpoint.
+	return strings.TrimSpace(envOr("", "GITHUB_TOKEN", "GH_TOKEN"))
+}
+
+// LatestTag asks the GitHub Releases API for the newest published release tag.
+// Its answer is only a hint: the release it names is trusted for what its
+// signature says, and an older one than the installed is refused.
+func (d *Downloader) LatestTag(ctx context.Context) (Tag, error) {
+	target := DefaultReleaseLatestURL
+	if v := os.Getenv("EXPLORER_RELEASE_LATEST_URL"); v != "" {
+		target = v
+	}
+	token := githubToken(target)
+	tag, err := d.latestTag(ctx, target, token)
+	var he *HTTPError
+	if token != "" && errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
+		// An expired or org-restricted token must not block a public read.
+		tag, err = d.latestTag(ctx, target, "")
+	}
+	if errors.As(err, &he) && (he.Status == http.StatusForbidden || he.Status == http.StatusTooManyRequests) {
+		return Tag{}, fmt.Errorf("%w (GitHub's anonymous API limit is probably used up: wait, set GITHUB_TOKEN, or name the release with --tag)", err)
+	}
+	return tag, err
+}
+
+func (d *Downloader) latestTag(ctx context.Context, target, token string) (Tag, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil) //nolint:gosec // G704: operator-configured release endpoint.
 	if err != nil {
 		return Tag{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "explorer-update")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := d.Client.Do(req) //nolint:gosec // G704: operator-configured release endpoint.
 	if err != nil {
 		return Tag{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Tag{}, &HTTPError{URL: url, Status: resp.StatusCode}
+		return Tag{}, &HTTPError{URL: target, Status: resp.StatusCode}
 	}
 	var body struct {
 		TagName string `json:"tag_name"`
@@ -534,6 +565,20 @@ func (d *Downloader) LatestTag(ctx context.Context) (Tag, error) {
 		return Tag{}, fmt.Errorf("latest release: %w", err)
 	}
 	return ParseTag(body.TagName)
+}
+
+// stagedReleaseTag reads the tag a pre-staged release directory (install.sh)
+// claims. LoadVerifiedRelease checks the claim against the signature.
+func stagedReleaseTag(dir string) (Tag, error) {
+	raw, err := readPrivateFile(dir, ManifestFile)
+	if err != nil {
+		return Tag{}, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Tag{}, fmt.Errorf("%s: %w", ManifestFile, err)
+	}
+	return ParseTag(m.Tag)
 }
 
 // FetchOptions selects and checks one release download.
@@ -588,16 +633,16 @@ func FetchRelease(ctx context.Context, d *Downloader, v Verifier, o FetchOptions
 	if base == "" {
 		base = ReleaseBaseURL()
 	}
-	url := func(name string) string { return base + "/" + o.Tag.String() + "/" + name }
+	assetURL := func(name string) string { return base + "/" + o.Tag.String() + "/" + name }
 	get := func(name string, limit int64) error {
-		if err := d.Get(ctx, url(name), filepath.Join(o.Dir, name), limit); err != nil {
+		if err := d.Get(ctx, assetURL(name), filepath.Join(o.Dir, name), limit); err != nil {
 			return fmt.Errorf("download %s: %w", name, err)
 		}
 		return nil
 	}
 	if err := get(SumsFile, maxMetaBytes); err != nil {
 		if IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %s has no published release assets (GitHub retains the newest 20 releases; pass --from-source to build an older tag from git): %w", ErrReleaseAssetsNotFound, o.Tag, err)
+			return nil, fmt.Errorf("%w: %s has no published release assets (GitHub keeps the newest 20 releases, and this box keeps the ones it last installed): %w", ErrReleaseAssetsNotFound, o.Tag, err)
 		}
 		return nil, err
 	}
@@ -645,9 +690,6 @@ func FetchRelease(ctx context.Context, d *Downloader, v Verifier, o FetchOptions
 		return nil, fmt.Errorf("%s: %w", asset, err)
 	}
 
-	if _, ok := sums[ManifestFile]; !ok {
-		return nil, fmt.Errorf("the signed %s does not list %s", SumsFile, asset)
-	}
 	if err := get(ManifestFile, maxMetaBytes); err != nil {
 		return nil, err
 	}
@@ -662,7 +704,7 @@ func FetchRelease(ctx context.Context, d *Downloader, v Verifier, o FetchOptions
 }
 
 // LoadVerifiedRelease re-reads and re-verifies a staging directory populated
-// by FetchRelease or scripts/lib/release.sh (checking both SHA256SUMS and the
+// by FetchRelease or install.sh (checking both SHA256SUMS and the
 // binary's signature, release.json, and ELF architecture).
 func LoadVerifiedRelease(ctx context.Context, v Verifier, dir string, tag Tag, arch, commit string) (*Fetched, error) {
 	if err := CheckPrivateDir(dir); err != nil {
@@ -754,18 +796,17 @@ func verifiedManifest(dir string, sums Sums, tag Tag, commit, arch string) (Mani
 		return Manifest{}, err
 	}
 	if commit != "" && !strings.EqualFold(m.Commit, commit) {
-		return Manifest{}, fmt.Errorf("%s says %s is commit %s, but the tag resolves to %s here — refusing a release whose tag was moved", ManifestFile, tag, m.Commit, commit)
+		return Manifest{}, fmt.Errorf("%s says %s is commit %s, but it was commit %s — refusing a release whose tag was moved", ManifestFile, tag, m.Commit, commit)
 	}
-	if arch != "" && len(m.Binaries) > 0 {
-		if b, ok := m.Binaries["linux/"+arch]; ok && b.SHA256 != "" {
-			asset := BinaryAsset(arch)
-			if b.Name != "" && b.Name != asset {
-				return Manifest{}, fmt.Errorf("%s: linux/%s binary name %q != %q", ManifestFile, arch, b.Name, asset)
-			}
-			if !strings.EqualFold(b.SHA256, sums[asset]) {
-				return Manifest{}, fmt.Errorf("%s: linux/%s sha256 %s != %s in %s", ManifestFile, arch, b.SHA256, sums[asset], SumsFile)
-			}
-		}
+	asset := BinaryAsset(arch)
+	b, ok := m.Binaries["linux/"+arch]
+	switch {
+	case !ok:
+		return Manifest{}, fmt.Errorf("%s does not list a linux/%s binary", ManifestFile, arch)
+	case b.Name != asset:
+		return Manifest{}, fmt.Errorf("%s: linux/%s binary name %q != %q", ManifestFile, arch, b.Name, asset)
+	case !strings.EqualFold(b.SHA256, sums[asset]):
+		return Manifest{}, fmt.Errorf("%s: linux/%s sha256 %s != %s in %s", ManifestFile, arch, b.SHA256, sums[asset], SumsFile)
 	}
 	return m, nil
 }
@@ -927,7 +968,7 @@ func CacheReleaseBundle(cacheRoot string, tag Tag, keepTag, srcDir, arch, binary
 	if cacheRoot == "" || !SupportedArch(arch) || binarySHA256 == "" {
 		return
 	}
-	dst := filepath.Join(cacheRoot, tag.String())
+	dst := filepath.Join(cacheRoot, filepath.Base(tag.String())) // always one path element
 	if filepath.Clean(srcDir) == filepath.Clean(dst) {
 		return
 	}

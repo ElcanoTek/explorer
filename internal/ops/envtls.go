@@ -59,7 +59,7 @@ func runEnv(ctx context.Context, u *ui, r Runner, p Paths, args []string) int {
 			return 1
 		}
 		if !ok {
-			u.fail(p.EnvFile() + " missing — run bootstrap.sh")
+			u.fail(p.EnvFile() + " missing — run: explorer bootstrap")
 			return 1
 		}
 		fmt.Fprint(u.out, redactEnv(text))

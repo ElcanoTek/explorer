@@ -97,7 +97,7 @@ func parseProvisionArgs(args []string) (provisionOpts, error) {
 			o.nonInteractive = true
 		case a == "-h" || a == "--help":
 			return o, usageError{"usage: explorer provision [--client=NAME] [--no-restart] [--non-interactive]\n" +
-				"Decrypts provision/clients/<NAME>.env.enc from the source checkout and merges it into .env " +
+				"Decrypts /etc/elcano/explorer/clients/<NAME>.env.enc (EXPLORER_BUNDLES_DIR) and merges it into .env " +
 				"inside a marked block. Passphrase: EXPLORER_PROVISION_PASSPHRASE, else /etc/elcano/passphrase " +
 				"(ELCANO_PASSPHRASE_FILE), else a prompt."}
 		default:
@@ -134,9 +134,9 @@ func provision(ctx context.Context, u *ui, r Runner, p Paths, o provisionOpts, p
 	if os.Geteuid() != 0 {
 		return errors.New("run as root: sudo explorer provision")
 	}
-	clientsDir := filepath.Join(p.SrcDir, "provision", "clients")
+	clientsDir := p.BundlesDir
 	if fi, err := os.Stat(clientsDir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("no %s — is %s a checkout?", clientsDir, p.SrcDir)
+		return fmt.Errorf("no bundle directory at %s — create it (root, 0700) and copy your <client>.env.enc there", clientsDir)
 	}
 	// The env file is service-owned data that root rewrites; require the
 	// hardened layout so a compromised service cannot redirect the write.

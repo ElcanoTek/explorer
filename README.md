@@ -307,8 +307,7 @@ with a customer-managed KMS key, add `kms:Decrypt` on that key.
 
 [**docs/DEPLOYMENT.md**](docs/DEPLOYMENT.md) is the authoritative guide:
 provisioning on Fedora/RHEL, the `explorer` service user and directory
-layout, systemd units, the operator CLI, TLS via Caddy, the
-attachment-cleanup timer, updates and rollback, health checks, and
+layout, systemd units, the operator CLI, TLS via Caddy, updates and rollback, health checks, and
 troubleshooting.
 
 The short version — one line on a Fedora/RHEL 9+ host with `sudo`:
@@ -317,21 +316,21 @@ The short version — one line on a Fedora/RHEL 9+ host with `sudo`:
 curl -fsSL https://raw.githubusercontent.com/ElcanoTek/explorer/main/install.sh | sudo bash
 ```
 
-The installer clones this repository into `/opt/explorer-src` and runs
-`scripts/bootstrap.sh`, which downloads and verifies the latest keyless
-Sigstore-signed `explorer` release binary (or compiles from source when
-`--from-source` / `EXPLORER_FROM_SOURCE=1` is passed) and hands over to
-`explorer bootstrap`: it installs the dependencies, writes
-`/opt/explorer/.env`, installs the binary, the systemd unit and the `explorer`
-operator CLI, and optionally sets up Caddy with automatic TLS. It asks for the
-authentication mode, the auth service's public key, and an optional S3 bucket;
-have those ready.
+The installer puts only a signed binary on the box: no source checkout, no
+Git, no Go or Node. It downloads the latest `explorer` release from this
+repository's public GitHub Releases (no token needed), verifies its keyless
+Sigstore signature with a pinned `cosign`, and hands over to
+`explorer bootstrap`: it writes `/opt/explorer/.env`, installs the binary, the
+systemd unit and the `explorer` operator CLI, and optionally sets up Caddy with
+automatic TLS. It asks for the authentication mode, the auth service's public
+key, and an optional S3 bucket; have those ready.
 
-Equivalent manual steps, if you'd rather clone yourself:
+To read the installer first, or to install a specific release:
 
 ```bash
-sudo git clone https://github.com/ElcanoTek/explorer.git /opt/explorer-src
-sudo bash /opt/explorer-src/scripts/bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/ElcanoTek/explorer/main/install.sh
+less install.sh
+sudo bash install.sh --tag vYYYY.MM.DD.N    # or no --tag for the latest
 ```
 
 Then manage the install with:

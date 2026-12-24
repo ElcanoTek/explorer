@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/netip"
 	"os"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ElcanoTek/explorer/internal/config"
 	"github.com/ElcanoTek/explorer/internal/dotenv"
 )
 
@@ -256,153 +254,68 @@ func writeEnv(p Paths, acct account, a bootstrapAnswers, text string, present bo
 	return writeFileAtomic(p.EnvFile(), []byte(out), 0o600, acct.uid, acct.gid)
 }
 
-// seedSource copies the running checkout into the install source location
-// as root-owned, non-group/world-writable files.
-func seedSource(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o755); err != nil { //nolint:gosec // G301: a public, root-owned directory by design.
-		return err
-	}
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, path)
-		target := filepath.Join(dst, rel)
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		mode := info.Mode().Perm() &^ 0o022
-		switch {
-		case d.IsDir():
-			if err := os.MkdirAll(target, mode|0o700); err != nil {
-				return err
-			}
-			return os.Chmod(target, mode|0o700)
-		case info.Mode().IsRegular():
-			return copyFileAtomic(path, target, mode, 0, 0)
-		default:
-			return fmt.Errorf("%s is not a regular file or directory", path)
-		}
-	})
-}
-
 type bootstrapOpts struct {
-	source     string
-	fromSource bool
-	tag        string
+	tag string
 }
 
-func parseBootstrapArgs(p Paths, args []string) (bootstrapOpts, error) {
-	o := bootstrapOpts{
-		fromSource: config.Truthy(os.Getenv("EXPLORER_FROM_SOURCE")) || config.Truthy(os.Getenv("EXPLORER_UPDATE_FROM_SOURCE")),
-		tag:        envOr("", "EXPLORER_RELEASE_TAG", "EXPLORER_UPDATE_TAG"),
-	}
+func parseBootstrapArgs(args []string) (bootstrapOpts, error) {
+	o := bootstrapOpts{tag: envOr("", "EXPLORER_RELEASE_TAG", "EXPLORER_UPDATE_TAG")}
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--source" && i+1 < len(args):
-			i++
-			o.source = args[i]
-		case strings.HasPrefix(args[i], "--source="):
-			o.source = strings.TrimPrefix(args[i], "--source=")
+			i++ // the checkout an older scripts/bootstrap.sh ran from; not used
+		case strings.HasPrefix(args[i], "--source="), args[i] == "--artifact":
 		case args[i] == "--from-source":
-			o.fromSource = true
-		case args[i] == "--artifact":
-			o.fromSource = false
+			return o, usageError{noSourceBuilds}
 		case args[i] == "--tag" && i+1 < len(args):
 			i++
 			o.tag = strings.TrimSpace(args[i])
 		case strings.HasPrefix(args[i], "--tag="):
 			o.tag = strings.TrimSpace(strings.TrimPrefix(args[i], "--tag="))
 		default:
-			return o, usageError{"usage: explorer bootstrap [--source DIR] [--tag vYYYY.MM.DD.N] [--from-source]"}
+			return o, usageError{"usage: explorer bootstrap [--tag vYYYY.MM.DD.N]"}
 		}
 	}
-	if o.source == "" {
-		o.source = p.SrcDir
-	}
-	return o, nil
+	return o, refuseSourceBuildEnv()
 }
 
-func stageBootstrapBinary(ctx context.Context, u *ui, r Runner, p Paths, o bootstrapOpts, staging, staged string) (string, Tag, error) {
-	if o.fromSource {
-		u.stepf("3/7  Building the Explorer binary")
-		if o.tag != "" {
-			t, err := ParseTag(o.tag)
-			if err != nil {
-				return "", Tag{}, err
-			}
-			tagRef := "refs/tags/" + t.String()
-			rev, err := gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
-			if err != nil || rev == "" {
-				if _, ferr := gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "--force", "--tags", "origin"); ferr == nil {
-					rev, err = gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
-				}
-			}
-			if err != nil || rev == "" {
-				return "", Tag{}, fmt.Errorf("release tag %s was not found in %s", t, p.SrcDir)
-			}
-			if err := checkoutReleaseCommit(ctx, r, p.SrcDir, rev); err != nil {
-				return "", Tag{}, err
-			}
-		}
-		revision, err := gitOut(ctx, r, p.SrcDir, "rev-parse", "HEAD^{commit}")
-		if err != nil {
-			return "", Tag{}, fmt.Errorf("could not resolve the installed source revision: %w", err)
-		}
-		if err := buildBinary(ctx, u, r, p, p.SrcDir, staged, revision); err != nil {
-			return "", Tag{}, fmt.Errorf("%w\nbuild failed — the installed service was not changed", err)
-		}
-		return revision, Tag{}, nil
-	}
-	u.stepf("3/7  Verifying the signed Explorer release binary")
-	var targetTag Tag
+// stageBootstrapBinary verifies the release to install into staged and
+// returns its commit and tag. On a re-run, the latest release must not be
+// older than the installed one; an explicit --tag may be.
+func stageBootstrapBinary(ctx context.Context, u *ui, p Paths, o bootstrapOpts, staging, staged string) (string, Tag, error) {
+	cur := readInstalledRelease(p)
+	var target Tag
 	var err error
-	if o.tag != "" {
-		targetTag, err = ParseTag(o.tag)
-	} else {
-		minTag, hasMinTag := newestMergedReleaseTag(ctx, r, p.SrcDir, "HEAD")
-		targetTag, err = NewDownloader().LatestTag(ctx)
-		if err == nil && hasMinTag && targetTag.Compare(minTag) < 0 {
-			return "", Tag{}, fmt.Errorf("latest release %s is older than the checkout's release %s — pass --tag %s to install an older release on purpose", targetTag, minTag, targetTag)
-		}
+	preStaged := strings.TrimSpace(os.Getenv("EXPLORER_RELEASE_STAGING"))
+	switch {
+	case o.tag != "":
+		target, err = ParseTag(o.tag)
+	case preStaged != "":
+		target, err = stagedReleaseTag(preStaged)
+	default:
+		target, err = NewDownloader().LatestTag(ctx)
 	}
 	if err != nil {
 		return "", Tag{}, fmt.Errorf("resolve release tag: %w", err)
 	}
-	tagRef := "refs/tags/" + targetTag.String()
-	revision, err := gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
-	if err != nil || revision == "" {
-		if _, ferr := gitOut(ctx, r, p.SrcDir, "fetch", "--quiet", "--force", "--tags", "origin"); ferr == nil {
-			revision, err = gitOut(ctx, r, p.SrcDir, "rev-parse", "--verify", "--quiet", tagRef+"^{commit}")
-		}
+	if o.tag == "" && cur != nil && target.Compare(cur.tag) < 0 {
+		return "", Tag{}, fmt.Errorf("%w: the latest release %s is older than the installed %s — pass --tag %s to install it on purpose", ErrDowngrade, target, cur.tag, target)
 	}
-	if err != nil || revision == "" {
-		return "", Tag{}, fmt.Errorf("release tag %s was not found in %s", targetTag, p.SrcDir)
-	}
-	if err := stageSignedRelease(ctx, p, targetTag, revision, "", true, staging, staged); err != nil {
+	commit, err := stageSignedRelease(ctx, p, target, pinnedCommit(target, cur), cur.tagString(), true, staging, staged)
+	if err != nil {
 		return "", Tag{}, fmt.Errorf("%w\nrelease verification failed — the installed service was not changed", err)
 	}
-	if err := checkoutReleaseCommit(ctx, r, p.SrcDir, revision); err != nil {
-		return "", Tag{}, err
-	}
-	u.okf("verified signed release %s (%s)", targetTag, short(revision))
-	return revision, targetTag, nil
+	u.okf("verified signed release %s (%s)", target, short(commit))
+	return commit, target, nil
 }
 
 func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) error {
-	o, err := parseBootstrapArgs(p, args)
+	o, err := parseBootstrapArgs(args)
 	if err != nil {
 		return err
 	}
 	if os.Geteuid() != 0 {
-		return errors.New("run as root: sudo bash scripts/bootstrap.sh")
-	}
-	if !exists(filepath.Join(o.source, "go.mod")) {
-		return fmt.Errorf("not an Explorer checkout at %s", o.source)
-	}
-	if err := RequireTrusted(o.source); err != nil {
-		return fmt.Errorf("%s is not an exclusively root-owned, non-writable, symlink-free checkout: %w", o.source, err)
+		return errors.New("run as root: sudo explorer bootstrap")
 	}
 	pr := newPrompter(u, os.Getenv("EXPLORER_BOOTSTRAP_NON_INTERACTIVE") == "1")
 	h := hostEnvFromEnv(u, r)
@@ -414,10 +327,7 @@ func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) 
 	u.sayf("Safe to re-run: existing .env is preserved; only missing values are prompted.")
 
 	u.stepf("1/7  Installing system dependencies via dnf")
-	pkgs := []string{"git", "curl", "ca-certificates"}
-	if o.fromSource {
-		pkgs = []string{"git", "golang", "ca-certificates"}
-	}
+	pkgs := []string{"ca-certificates"}
 	if h.dryRun {
 		u.infof("[dry-run] dnf install -y %s", strings.Join(pkgs, " "))
 	} else if res := r.Run(ctx, Cmd{Name: "dnf", Args: append([]string{"install", "-y"}, pkgs...), Timeout: 30 * time.Minute}); res.Code != 0 {
@@ -428,18 +338,19 @@ func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) 
 	h.sshKeyOnly(ctx)
 
 	u.stepf("2/7  Preparing %s + '%s' user", p.AppDir, p.AppUser)
-	acct, err := prepareAccountAndSource(ctx, u, r, p, o.source)
+	acct, err := prepareAccount(ctx, r, p)
 	if err != nil {
 		return err
 	}
 
-	staging, err := newStaging(p, ".explorer-build.")
+	u.stepf("3/7  Verifying the signed Explorer release binary")
+	staging, err := newStaging(p, ".explorer-release.")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(staging)
 	staged := filepath.Join(staging, "explorer")
-	revision, targetTag, err := stageBootstrapBinary(ctx, u, r, p, o, staging, staged)
+	revision, targetTag, err := stageBootstrapBinary(ctx, u, p, o, staging, staged)
 	if err != nil {
 		return err
 	}
@@ -454,15 +365,10 @@ func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) 
 	if _, err := preserveAndReport(u, p); err != nil {
 		return err
 	}
-	if err := installApp(p, acct, staged, revision); err != nil {
+	if err := installApp(p, acct, staged, revision, targetTag.String()); err != nil {
 		return err
 	}
-	if o.fromSource {
-		removeInstalledRelease(p)
-	} else {
-		_ = writeInstalledRelease(p, targetTag, revision, p.BinPath())
-	}
-	u.okf("binary installed at %s (%s)", p.BinPath(), short(revision))
+	u.okf("%s installed at %s", targetTag, p.BinPath())
 
 	u.stepf("4/7  Configuring the instance")
 	text, present, shared, current, err := existingEnv(p)
@@ -531,9 +437,8 @@ func runBootstrap(ctx context.Context, u *ui, r Runner, p Paths, args []string) 
 	return nil
 }
 
-// prepareAccountAndSource creates the service account and its state
-// directory, and seeds the root-owned install checkout from source.
-func prepareAccountAndSource(ctx context.Context, u *ui, r Runner, p Paths, source string) (account, error) {
+// prepareAccount creates the service account and its state directory.
+func prepareAccount(ctx context.Context, r Runner, p Paths) (account, error) {
 	if _, err := lookupAccount(p.AppUser); err != nil {
 		if res := r.Run(ctx, Cmd{Name: "useradd", Args: []string{"--system", "--home-dir", p.AppDir, "--shell", "/usr/sbin/nologin", p.AppUser}, Timeout: time.Minute}); res.Code != 0 {
 			return account{}, fmt.Errorf("useradd failed: %s", strings.TrimSpace(res.Stderr))
@@ -552,26 +457,12 @@ func prepareAccountAndSource(ctx context.Context, u *ui, r Runner, p Paths, sour
 	if err := os.Chmod(p.StateDir, 0o700); err != nil { //nolint:gosec // G302: deliberate mode for a root-installed file.
 		return account{}, err
 	}
-	if !exists(filepath.Join(p.SrcDir, ".git")) {
-		if !exists(filepath.Join(source, ".git")) {
-			return account{}, fmt.Errorf("bootstrap must run from a git checkout (no .git at %s)", source)
-		}
-		if err := seedSource(source, p.SrcDir); err != nil {
-			return account{}, fmt.Errorf("could not copy %s → %s: %w", source, p.SrcDir, err)
-		}
-		u.okf("copied %s → %s", source, p.SrcDir)
-	} else {
-		u.infof("%s already exists — leaving it in place", p.SrcDir)
-	}
-	if err := RequireTrusted(p.SrcDir); err != nil {
-		return account{}, fmt.Errorf("%s is not safe for root-run updates; re-clone it as root: %w", p.SrcDir, err)
-	}
 	return acct, nil
 }
 
 // offerProvision merges an encrypted config bundle when one is present.
 func offerProvision(ctx context.Context, u *ui, r Runner, p Paths, pr *prompter) {
-	if bundles := listBundles(filepath.Join(p.SrcDir, "provision", "clients")); len(bundles) > 0 {
+	if bundles := listBundles(p.BundlesDir); len(bundles) > 0 {
 		u.stepf("Encrypted config bundle (optional)")
 		ans, _ := pr.value(os.Getenv("EXPLORER_BOOTSTRAP_PROVISION"), "EXPLORER_BOOTSTRAP_PROVISION", "Provision config from the encrypted bundle now? (Y/n)", "Y", false)
 		if strings.HasPrefix(strings.ToLower(ans), "y") {

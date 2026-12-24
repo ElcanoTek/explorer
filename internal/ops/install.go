@@ -14,11 +14,30 @@ import (
 	"github.com/ElcanoTek/explorer/deploy"
 )
 
-// installApp puts the binary and the revision marker into the app directory
-// and re-secures the dotenv files. The directory itself is root:root 0755.
-func installApp(p Paths, acct account, binarySrc, revision string) error {
+// newStaging creates a private directory beside the app directory: same
+// filesystem (renames are atomic) and, under SELinux, not /tmp.
+func newStaging(p Paths, pattern string) (string, error) {
+	parent := filepath.Dir(p.AppDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil { //nolint:gosec // G301: a public, root-owned directory by design.
+		return "", err
+	}
+	// Root is about to run a binary from here: nobody else may swap it.
+	if err := RequireTrustedPath(parent); err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(parent, pattern)
+	if err != nil {
+		return "", err
+	}
+	return dir, os.Chmod(dir, 0o700) //nolint:gosec // G302: deliberate mode for a root-installed file.
+}
+
+// installApp puts the binary, the revision marker and (when tag is known) the
+// release record into the app directory and re-secures the dotenv files. The
+// directory itself is root:root 0755.
+func installApp(p Paths, acct account, binarySrc, revision, tag string) error {
 	if !validRevision(revision) {
-		return fmt.Errorf("invalid source revision: %s", revision)
+		return fmt.Errorf("invalid release commit: %s", revision)
 	}
 	if fi, err := os.Lstat(p.AppDir); err == nil && (!fi.IsDir() || fi.Mode()&os.ModeSymlink != 0) {
 		return fmt.Errorf("%s is not a real directory", p.AppDir)
@@ -46,12 +65,21 @@ func installApp(p Paths, acct account, binarySrc, revision string) error {
 	if err := writeFileAtomic(p.RevisionFile(), []byte(revision+"\n"), 0o644, int(trustedUID), int(trustedUID)); err != nil {
 		return err
 	}
+	if tag != "" {
+		t, err := ParseTag(tag)
+		if err != nil {
+			return err
+		}
+		if err := writeInstalledRelease(p, t, revision); err != nil {
+			return err
+		}
+	}
 	return secureEnvFiles(p, acct)
 }
 
 // installSystemFiles writes every file the service needs outside the app
-// directory. They come from this binary (embedded at build time from the
-// verified checkout) — never from a service-writable path.
+// directory. They come from this binary (package deploy embeds them) — never
+// from a service-writable path.
 func installSystemFiles(ctx context.Context, u *ui, r Runner, p Paths, binarySrc string) error {
 	root := int(trustedUID)
 	files := []struct {
@@ -81,7 +109,7 @@ func installSystemFiles(ctx context.Context, u *ui, r Runner, p Paths, binarySrc
 		return fmt.Errorf("systemd-tmpfiles --create failed: %s", res.Stderr)
 	}
 	if _, ok := r.LookPath("restorecon"); ok {
-		r.Run(ctx, Cmd{Name: "restorecon", Args: []string{"-RF", p.AppDir, p.SrcDir, p.UnitPath(), p.TmpfilesPath(), p.CLITarget, p.MotdTarget}, Timeout: 5 * time.Minute})
+		r.Run(ctx, Cmd{Name: "restorecon", Args: []string{"-RF", p.AppDir, p.UnitPath(), p.TmpfilesPath(), p.CLITarget, p.MotdTarget}, Timeout: 5 * time.Minute})
 	}
 	if res := r.Run(ctx, Cmd{Name: "systemctl", Args: []string{"daemon-reload"}, Timeout: time.Minute}); res.Code != 0 {
 		return fmt.Errorf("systemctl daemon-reload failed: %s", res.Stderr)

@@ -52,24 +52,17 @@ func newLifecycle(t *testing.T) *lifecycle {
 	t.Cleanup(srv.Close)
 	lc := &lifecycle{t: t, base: base, health: &code}
 	lc.p = Paths{
-		SrcDir: filepath.Join(base, "src"), AppDir: filepath.Join(base, "app"), AppUser: testServiceUser,
-		StateDir: filepath.Join(base, "state"), BuildCache: filepath.Join(base, "cache"),
+		LegacySrcDir: filepath.Join(base, "src"), AppDir: filepath.Join(base, "app"), AppUser: testServiceUser,
+		StateDir: filepath.Join(base, "state"), CacheDir: filepath.Join(base, "cache"),
 		SystemdDir: filepath.Join(base, "systemd"), TmpfilesDir: filepath.Join(base, "tmpfiles"),
 		CLITarget: filepath.Join(base, "usr-local-bin", "explorer"), MotdTarget: filepath.Join(base, "motd"),
 		LockFile: filepath.Join(base, "update.lock"), HealthURL: srv.URL + "/health", HealthAttempts: 1,
 		Service: "explorer.service", Caddyfile: filepath.Join(base, "Caddyfile"),
 	}
-	// The verified checkout: a root-owned git repository.
-	for _, d := range []string{lc.p.SrcDir, lc.p.SystemdDir, lc.p.TmpfilesDir, filepath.Dir(lc.p.CLITarget)} {
+	for _, d := range []string{lc.p.SystemdDir, lc.p.TmpfilesDir, filepath.Dir(lc.p.CLITarget)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	writeFile(t, filepath.Join(lc.p.SrcDir, "go.mod"), "module example\n", 0o644)
-	if _, err := exec.LookPath("git"); err == nil {
-		gitT(t, lc.p.SrcDir, "init", "-q", "-b", "main")
-		gitT(t, lc.p.SrcDir, "add", ".")
-		gitT(t, lc.p.SrcDir, "commit", "-qm", "fixture")
 	}
 	lc.binary = filepath.Join(base, "staged-explorer")
 	writeFile(t, lc.binary, "#!/bin/sh\necho new binary\n", 0o755)
@@ -273,30 +266,19 @@ func TestLifecycleRolledBackUpdateStillKeepsFilesItDoesNotOwn(t *testing.T) {
 	}
 }
 
-func TestLifecycleRefusesUntrustedSource(t *testing.T) {
+// Root runs the staged binary from beside the app directory, so nobody else
+// may be able to write there.
+func TestLifecycleRefusesUntrustedInstallParent(t *testing.T) {
 	lc := newLifecycle(t)
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	u, _ := testUI()
-	run := func() error {
-		return runUpdate(context.Background(), u, lc.f, lc.p, true, nil, strings.NewReader(""))
-	}
-	if err := os.Chmod(lc.p.SrcDir, 0o775); err != nil {
+	lc.publish(t, "v2026.11.07.2", revNew)
+	if err := os.Chmod(lc.base, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(); err == nil || !strings.Contains(err.Error(), "not safe") {
-		t.Fatalf("group-writable source: %v", err)
-	}
-	_ = os.Chmod(lc.p.SrcDir, 0o755)
-	if err := os.Symlink("go.mod", filepath.Join(lc.p.SrcDir, "service-link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("symlinked source: %v", err)
+	if err := lc.update("--yes"); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+		t.Fatalf("group-writable parent: %v", err)
 	}
 	if lc.f.called("systemctl stop") {
-		t.Fatal("an untrusted source reached the swap")
+		t.Fatal("an untrusted parent directory reached the swap")
 	}
 }
 
@@ -312,68 +294,76 @@ func TestLifecycleLockIsExclusive(t *testing.T) {
 	}
 }
 
-func TestLifecycleSignedReleaseUpdateWithoutGo(t *testing.T) {
-	lc := newLifecycle(t)
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	origin := filepath.Join(lc.base, "origin.git")
-	gitT(t, lc.base, "init", "-q", "--bare", "-b", "main", origin)
-	gitT(t, lc.p.SrcDir, "remote", "add", "origin", origin)
-	gitT(t, lc.p.SrcDir, "tag", "v2026.11.07.1")
-	gitT(t, lc.p.SrcDir, "push", "-q", "origin", "main", "refs/tags/v2026.11.07.1")
+// publish serves tag as the latest release.
+func (lc *lifecycle) publish(t *testing.T, tag, commit string) {
+	t.Helper()
+	stubReleases(t, newReleaseFixture(t, tag, commit).server(t).URL)
+}
 
-	seed := filepath.Join(lc.base, "seed")
-	gitT(t, lc.base, "clone", "-q", origin, seed)
-	writeFile(t, filepath.Join(seed, "release.txt"), "v2\n", 0o644)
-	gitT(t, seed, "add", ".")
-	gitT(t, seed, "commit", "-qm", "release two")
-	commit2 := gitT(t, seed, "rev-parse", "HEAD")
-	gitT(t, seed, "tag", "v2026.11.07.2")
-	gitT(t, seed, "push", "-q", "origin", "main", "refs/tags/v2026.11.07.2")
-
-	fx := newReleaseFixture(t, "v2026.11.07.2", commit2)
-	srv := fx.server(t)
-	t.Setenv("EXPLORER_RELEASE_BASE_URL", srv.URL)
-	t.Setenv("EXPLORER_RELEASE_LATEST_URL", srv.URL+"/latest")
-	t.Setenv("EXPLORER_RELEASE_STAGING", "")
-	t.Setenv("EXPLORER_FROM_SOURCE", "")
-
-	origVerifier := newReleaseVerifier
-	t.Cleanup(func() { newReleaseVerifier = origVerifier })
-	newReleaseVerifier = func(context.Context, *Downloader, Paths, string) (Verifier, error) {
-		return &fakeVerifier{}, nil
-	}
-
-	lc.f.real["git"] = true
-	origHandle := lc.f.handle
+// update runs phase one, with the staged binary's phase two run in-process
+// from the environment it was handed.
+func (lc *lifecycle) update(args ...string) error {
+	orig := lc.f.handle
+	defer func() { lc.f.handle = orig }()
 	lc.f.handle = func(c Cmd) Result {
-		if len(c.Args) == 1 && c.Args[0] == applyVerb {
-			u, _ := testUI()
-			before, after := "", ""
-			for _, kv := range c.Env {
-				if v, ok := strings.CutPrefix(kv, "EXPLORER_UPDATE_BEFORE="); ok {
-					before = v
-				}
-				if v, ok := strings.CutPrefix(kv, "EXPLORER_UPDATE_AFTER="); ok {
-					after = v
-				}
-			}
-			if err := applyUpdate(context.Background(), u, lc.f, lc.p, applyInput{
-				binary: c.Name, before: before, after: after, locked: true,
-			}); err != nil {
-				return Result{Code: 1, Stderr: err.Error()}
-			}
-			return Result{}
+		if len(c.Args) != 1 || c.Args[0] != applyVerb {
+			return orig(c)
 		}
-		return origHandle(c)
+		env := map[string]string{}
+		for _, kv := range c.Env {
+			k, v, _ := strings.Cut(kv, "=")
+			env[k] = v
+		}
+		u, _ := testUI()
+		if err := applyUpdate(context.Background(), u, lc.f, lc.p, applyInput{
+			binary: env["EXPLORER_UPDATE_BINARY"], before: env["EXPLORER_UPDATE_BEFORE"], after: env["EXPLORER_UPDATE_AFTER"],
+			tag: env["EXPLORER_UPDATE_RELEASE"], locked: env["EXPLORER_UPDATE_LOCKED"] == "1",
+		}); err != nil {
+			lc.t.Log(err)
+			return Result{Code: 1}
+		}
+		return Result{}
 	}
-
 	u, _ := testUI()
-	if err := runUpdate(context.Background(), u, lc.f, lc.p, false, []string{"--yes"}, strings.NewReader("")); err != nil {
+	return runUpdate(context.Background(), u, lc.f, lc.p, false, args, strings.NewReader(""))
+}
+
+// The whole update on a box with no checkout, no git and no Go.
+func TestLifecycleSignedReleaseUpdateIsBinaryOnly(t *testing.T) {
+	lc := newLifecycle(t)
+	lc.publish(t, "v2026.11.07.2", revNew)
+	if err := lc.update("--yes"); err != nil {
 		t.Fatal(err)
 	}
-	if !revisionMatches(lc.p, commit2) || gitT(t, lc.p.SrcDir, "rev-parse", "HEAD") != commit2 {
-		t.Fatalf("installed revision or checkout not at %s", commit2)
+	rec := readInstalledRelease(lc.p)
+	if rec.tagString() != "v2026.11.07.2" || !revisionMatches(lc.p, revNew) || !releaseBinaryMatches(lc.p, rec) {
+		t.Fatalf("installed: %+v", rec)
+	}
+	if uid, _, mode := ownerMode(t, lc.p.ReleaseFile()); uid != 0 || mode != 0o644 {
+		t.Fatalf("release record %d %v", uid, mode)
+	}
+	if exists(lc.p.LegacySrcDir) {
+		t.Fatal("the update created a source checkout")
+	}
+	for _, c := range lc.f.calls {
+		if strings.HasPrefix(c, "git") || strings.HasPrefix(c, "go ") || strings.HasPrefix(c, "dnf") {
+			t.Errorf("the update ran %q", c)
+		}
+	}
+
+	// Nothing to do the second time.
+	lc.f.calls = nil
+	if err := lc.update("--yes"); err != nil || lc.f.called("systemctl stop") {
+		t.Fatalf("second update: %v %v", err, lc.f.calls)
+	}
+
+	// A failed update puts the release record back with the binary.
+	lc.publish(t, "v2026.11.07.3", revOld)
+	*lc.health = http.StatusInternalServerError
+	if err := lc.update("--yes"); err == nil {
+		t.Fatal("an unhealthy update succeeded")
+	}
+	if got := readInstalledRelease(lc.p); got == nil || *got != *rec || !releaseBinaryMatches(lc.p, got) {
+		t.Fatalf("after the rollback: %+v", got)
 	}
 }

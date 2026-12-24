@@ -21,9 +21,9 @@
 #            and SHA256SUMS with keyless Sigstore OIDC, verifies every signature
 #            against the release workflow identity, creates the GitHub Release,
 #            and retains the newest 20 release objects as the remote signed
-#            rollback window (older git tags remain for version comparison,
-#            audit history, and --from-source builds, while hosts also cache
-#            their own installed release bundles locally).
+#            rollback window (older git tags remain for version comparison and
+#            audit history, while hosts also cache their own installed release
+#            bundles locally).
 name: Release
 
 on:
@@ -474,9 +474,8 @@ jobs:
           # so a host can always roll back to its previously installed release
           # even after more than RETAIN releases have been published. Older git
           # tags are intentionally kept (`gh release delete` without
-          # `--cleanup-tag`) so boxes upgrading from an older release still
-          # resolve their current tag, same-day ordinals are never reused, and
-          # older tags can still be built with `--from-source`.
+          # `--cleanup-tag`) so boxes still updating through a git checkout
+          # resolve their current tag and same-day ordinals are never reused.
           RETAIN="${RELEASE_RETAIN:-20}"
           prune_failed=0
           for _pass in 1 2 3 4 5; do

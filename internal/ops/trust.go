@@ -58,46 +58,6 @@ func RequireTrustedPath(path string) error {
 	}
 }
 
-// RequireTrusted checks a source tree root updates execute from: a real
-// directory with a trusted path, and inside it nothing owned by anyone but
-// root, nothing group- or world-writable, and no symlink at all.
-func RequireTrusted(dir string) error {
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("%s is not a real directory", dir)
-	}
-	if err := RequireTrustedPath(dir); err != nil {
-		return err
-	}
-	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if path != dir && errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			if path != dir && errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		switch {
-		case info.Mode()&fs.ModeSymlink != 0:
-			return fmt.Errorf("%s is a symlink; remove it (install trees must be symlink-free)", path)
-		case statT(info).Uid != trustedUID:
-			return fmt.Errorf("%s is not owned by root; fix its ownership", path)
-		case info.Mode().Perm()&0o022 != 0:
-			return fmt.Errorf("%s is writable by group or others; fix its mode", path)
-		}
-		return nil
-	})
-}
-
 // account is a resolved service user.
 type account struct {
 	name     string
@@ -207,18 +167,25 @@ func layoutCheck(p Paths) error {
 			return fmt.Errorf("%s must be %s:%s 0600 with one link", f, acct.name, acct.name)
 		}
 	}
-	return RequireTrusted(p.SrcDir)
+	return RequireTrustedPath(filepath.Dir(p.AppDir))
 }
 
-// revisionMatches reports whether the installed revision marker is a sound
-// root-owned file naming expected.
-func revisionMatches(p Paths, expected string) bool {
-	fi, err := os.Lstat(p.RevisionFile())
+// readMarker reads one of the installer's marker files, which must be a sound
+// root-owned file.
+func readMarker(path string) (string, bool) {
+	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || statT(fi).Uid != trustedUID || statT(fi).Nlink != 1 || fi.Mode().Perm() != 0o644 {
-		return false
+		return "", false
 	}
-	raw, err := os.ReadFile(p.RevisionFile())
-	return err == nil && strings.TrimSpace(string(raw)) == expected
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: a path the installer chose, not request input.
+	return strings.TrimSpace(string(raw)), err == nil
+}
+
+// revisionMatches reports whether the installed revision marker names
+// expected.
+func revisionMatches(p Paths, expected string) bool {
+	got, ok := readMarker(p.RevisionFile())
+	return ok && got == expected
 }
 
 func validRevision(rev string) bool {
