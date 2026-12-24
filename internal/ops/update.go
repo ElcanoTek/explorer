@@ -5,6 +5,7 @@ package ops
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/ElcanoTek/explorer/deploy"
 	"github.com/ElcanoTek/explorer/internal/config"
 	"github.com/ElcanoTek/explorer/internal/dotenv"
 )
@@ -249,6 +251,32 @@ func releaseBinaryMatches(p Paths, rec *installedRelease) bool {
 	return err == nil && got == rec.sha256
 }
 
+// systemFilesMatch reports whether the operator CLI and installed unit/config
+// files outside AppDir match the recorded release and embedded templates, so a
+// missing or corrupted /usr/local/bin/explorer or unit file triggers a repair.
+func systemFilesMatch(p Paths, rec *installedRelease) bool {
+	if rec == nil {
+		return false
+	}
+	if cliSum, err := fileSHA256(p.CLITarget); err != nil || cliSum != rec.sha256 {
+		return false
+	}
+	for _, f := range []struct {
+		path string
+		want []byte
+	}{
+		{p.UnitPath(), deploy.ServiceUnit},
+		{p.TmpfilesPath(), deploy.TmpfilesConf},
+		{p.MotdTarget, deploy.Motd},
+	} {
+		got, err := os.ReadFile(f.path) //nolint:gosec // G304: fixed system path derived from Paths.
+		if err != nil || !bytes.Equal(got, f.want) {
+			return false
+		}
+	}
+	return true
+}
+
 // pinnedCommit is the commit target must be, when that is already known: the
 // operator's EXPLORER_RELEASE_COMMIT, or the installed commit when the
 // installed tag is reinstalled (a published tag never moves).
@@ -290,7 +318,7 @@ func chooseRelease(ctx context.Context, u *ui, p Paths, o updateOpts, cur *insta
 	case target.Compare(cur.tag) < 0 && !o.allowDowngrade:
 		return Tag{}, false, downgradeError(target, cur.tag)
 	case target == cur.tag:
-		if !o.rebuild && layoutCheck(p) == nil && revisionMatches(p, cur.commit) && releaseBinaryMatches(p, cur) {
+		if !o.rebuild && layoutCheck(p) == nil && revisionMatches(p, cur.commit) && releaseBinaryMatches(p, cur) && systemFilesMatch(p, cur) {
 			u.okf("already on %s (%s); installed layout is healthy", target, short(cur.commit))
 			return target, false, nil
 		}

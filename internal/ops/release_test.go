@@ -18,11 +18,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ElcanoTek/explorer/deploy"
 )
 
 type fakeVerifier struct {
@@ -523,11 +526,33 @@ func newUpdateFixture(t *testing.T) *updateFixture {
 	t.Helper()
 	asTestUser(t)
 	base := privateTempDir(t)
-	p := Paths{AppDir: filepath.Join(base, "app"), CacheDir: filepath.Join(base, "cache")}
-	if err := os.MkdirAll(filepath.Dir(p.BinPath()), 0o755); err != nil {
+	curUser, err := user.Current()
+	if err != nil {
 		t.Fatal(err)
 	}
+	p := Paths{
+		AppDir:      filepath.Join(base, "app"),
+		AppUser:     curUser.Username,
+		CacheDir:    filepath.Join(base, "cache"),
+		CLITarget:   filepath.Join(base, "bin", "explorer"),
+		SystemdDir:  filepath.Join(base, "systemd"),
+		TmpfilesDir: filepath.Join(base, "tmpfiles"),
+		MotdTarget:  filepath.Join(base, "motd"),
+		Service:     "explorer.service",
+	}
+	for _, dir := range []string{p.AppDir, filepath.Dir(p.BinPath()), filepath.Dir(p.CLITarget), p.SystemdDir, p.TmpfilesDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeFile(t, p.BinPath(), "installed binary", 0o755)
+	writeFile(t, p.CLITarget, "installed binary", 0o755)
+	writeFile(t, p.UnitPath(), string(deploy.ServiceUnit), 0o644)
+	writeFile(t, p.TmpfilesPath(), string(deploy.TmpfilesConf), 0o644)
+	writeFile(t, p.MotdTarget, string(deploy.Motd), 0o644)
 	writeFile(t, p.RevisionFile(), revOld+"\n", 0o644)
 	if err := writeInstalledRelease(p, mustTag(t, "v2026.11.07.1"), revOld); err != nil {
 		t.Fatal(err)
@@ -583,6 +608,12 @@ func TestChooseRelease(t *testing.T) {
 	if tag, install, _, err := f.choose(updateOpts{yes: true, rebuild: true}, ""); err != nil || !install || tag.String() != "v2026.11.07.1" {
 		t.Fatalf("rebuild: %v %v %v", tag, install, err)
 	}
+	// The installed tag with a missing/corrupted CLI or unit triggers a repair reinstall.
+	_ = os.Remove(f.p.CLITarget)
+	if _, install, out, err := f.choose(updateOpts{yes: true, tag: "v2026.11.07.1"}, ""); err != nil || !install || !strings.Contains(out, "reinstalling") {
+		t.Fatalf("missing CLI: %v %v\n%s", install, err, out)
+	}
+	writeFile(t, f.p.CLITarget, "installed binary", 0o755)
 	// The installed tag with a changed binary is reinstalled, not skipped.
 	writeFile(t, f.p.BinPath(), "tampered", 0o755)
 	if _, install, out, err := f.choose(updateOpts{yes: true, tag: "v2026.11.07.1"}, ""); err != nil || !install || !strings.Contains(out, "reinstalling") {
@@ -602,11 +633,30 @@ func TestChooseRelease(t *testing.T) {
 func TestInstalledReleaseRecord(t *testing.T) {
 	f := newUpdateFixture(t)
 	rec := readInstalledRelease(f.p)
-	if rec == nil || rec.tagString() != "v2026.11.07.1" || rec.commit != revOld || !releaseBinaryMatches(f.p, rec) {
+	if rec == nil || rec.tagString() != "v2026.11.07.1" || rec.commit != revOld || !releaseBinaryMatches(f.p, rec) || !systemFilesMatch(f.p, rec) {
 		t.Fatalf("record: %+v", rec)
 	}
 	if pinnedCommit(rec.tag, rec) != revOld || pinnedCommit(f.fx.tag, rec) != "" {
 		t.Fatal("only a reinstall of the installed tag is pinned to its commit")
+	}
+	// A missing or corrupted operator CLI or stale unit fails systemFilesMatch
+	// so same-tag update / install.sh --update repairs it instead of skipping.
+	_ = os.Remove(f.p.CLITarget)
+	if systemFilesMatch(f.p, rec) {
+		t.Fatal("missing CLI still matched systemFilesMatch")
+	}
+	writeFile(t, f.p.CLITarget, "tampered", 0o755)
+	if systemFilesMatch(f.p, rec) {
+		t.Fatal("corrupted CLI still matched systemFilesMatch")
+	}
+	writeFile(t, f.p.CLITarget, "installed binary", 0o755)
+	writeFile(t, f.p.UnitPath(), "stale unit\n", 0o644)
+	if systemFilesMatch(f.p, rec) {
+		t.Fatal("stale systemd unit still matched systemFilesMatch")
+	}
+	writeFile(t, f.p.UnitPath(), string(deploy.ServiceUnit), 0o644)
+	if !systemFilesMatch(f.p, rec) {
+		t.Fatal("restored system files should match")
 	}
 	writeFile(t, f.p.BinPath(), "tampered", 0o755)
 	if releaseBinaryMatches(f.p, rec) {
