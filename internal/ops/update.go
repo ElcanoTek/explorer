@@ -269,7 +269,7 @@ func systemFilesMatch(p Paths, rec *installedRelease) bool {
 		{p.TmpfilesPath(), deploy.TmpfilesConf},
 		{p.MotdTarget, deploy.Motd},
 	} {
-		got, err := os.ReadFile(f.path) //nolint:gosec // G304: fixed system path derived from Paths.
+		got, err := os.ReadFile(f.path)
 		if err != nil || !bytes.Equal(got, f.want) {
 			return false
 		}
