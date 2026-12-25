@@ -32,13 +32,14 @@ const (
 
 // Inbox is the archive reader.
 type Inbox struct {
+	cache *headerCache
 	store Store
 	s     config.Settings
 }
 
 // New returns an Inbox over store with the archive layout in s.
 func New(store Store, s config.Settings) *Inbox {
-	return &Inbox{store: store, s: s}
+	return &Inbox{store: store, s: s, cache: newHeaderCache(25000)}
 }
 
 // Row is one result line.

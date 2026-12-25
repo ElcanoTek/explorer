@@ -96,6 +96,7 @@ type Streamer interface {
 
 // Object is one listed archive object.
 type Object struct {
+	ETag         string
 	Key          string
 	LastModified time.Time
 	Size         int64
@@ -226,7 +227,7 @@ func (st *s3Store) List(parent context.Context, prefix, token string, maxKeys in
 	}
 	page = ListPage{Objects: make([]Object, 0, len(out.Contents))}
 	for _, o := range out.Contents {
-		obj := Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size)}
+		obj := Object{ETag: aws.ToString(o.ETag), Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size)}
 		if o.LastModified != nil {
 			obj.LastModified = o.LastModified.UTC()
 		}
@@ -239,7 +240,14 @@ func (st *s3Store) List(parent context.Context, prefix, token string, maxKeys in
 }
 
 func (st *s3Store) Get(parent context.Context, key string, maxBytes int64) (data []byte, err error) {
-	in := &s3.GetObjectInput{Bucket: aws.String(st.bucket), Key: aws.String(key)}
+	return st.getListed(parent, Object{Key: key}, maxBytes)
+}
+
+func (st *s3Store) getListed(parent context.Context, obj Object, maxBytes int64) (data []byte, err error) {
+	in := &s3.GetObjectInput{Bucket: aws.String(st.bucket), Key: aws.String(obj.Key)}
+	if obj.ETag != "" {
+		in.IfMatch = aws.String(obj.ETag)
+	}
 	limit, timeout := st.maxObject, st.tuning.object
 	if maxBytes > 0 {
 		in.Range = aws.String(fmt.Sprintf("bytes=0-%d", maxBytes-1))

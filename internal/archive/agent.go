@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ElcanoTek/explorer/internal/mailmsg"
@@ -34,7 +35,7 @@ import (
 //   - Fail loudly: any S3 error fails the whole search. Only a message that
 //     cannot be read as mail (an empty object, an oversize object) is
 //     skipped, and counted in ParseErrors.
-//   - Bounded memory: candidates are read fetchWorkers at a time, a whole
+//   - Bounded memory: a fixed pool processes candidates, a whole
 //     message is reduced to its small result (names, links, a preview) as
 //     soon as it is read, and the kept matches never exceed the limit.
 
@@ -104,18 +105,39 @@ type agentHeaders struct {
 	authenticated           bool
 }
 
+// Bind both GETs to the listed version. A concurrent overwrite must never
+// poison the cache or open a replacement body under a cached verdict.
+func (in *Inbox) getListed(ctx context.Context, obj Object, n int64) ([]byte, error) {
+	if st, ok := in.store.(interface {
+		getListed(context.Context, Object, int64) ([]byte, error)
+	}); ok {
+		return st.getListed(ctx, obj, n)
+	}
+	return in.store.Get(ctx, obj.Key, n)
+}
+
 // readAgentHeaders reads the header block with a ranged GET. ok is false for
 // an object that is not mail (empty: S3 answers InvalidRange); any other
 // error is an S3 failure.
-func (in *Inbox) readAgentHeaders(ctx context.Context, key string) (agentHeaders, bool, error) {
-	chunk, err := in.store.Get(ctx, key, int64(in.s.HeaderFetchBytes))
+func (in *Inbox) readAgentHeaders(ctx context.Context, obj Object) (agentHeaders, bool, error) {
+	k := headerKey{obj.Key, obj.ETag}
+	if obj.ETag != "" {
+		if h, ok := in.cache.get(k); ok {
+			return h, true, nil
+		}
+	}
+	chunk, err := in.getListed(ctx, obj, int64(in.s.HeaderFetchBytes))
 	if errors.Is(err, ErrInvalidRange) {
 		return agentHeaders{}, false, nil
 	}
 	if err != nil {
 		return agentHeaders{}, false, err
 	}
-	return in.headersOf(mailmsg.ParseHeaders(chunk)), true, nil
+	h := in.headersOf(mailmsg.ParseHeaders(chunk))
+	if obj.ETag != "" {
+		in.cache.put(k, h)
+	}
+	return h, true, nil
 }
 
 func (in *Inbox) headersOf(h mailmsg.Header) agentHeaders {
@@ -149,8 +171,8 @@ type digest struct {
 // digestMessage reads one whole message and reduces it to a digest. ok is
 // false for an object that cannot be read as mail; any other error is an S3
 // failure.
-func (in *Inbox) digestMessage(ctx context.Context, key string, keepBody bool) (digest, error) {
-	raw, err := in.store.Get(ctx, key, 0)
+func (in *Inbox) digestMessage(ctx context.Context, obj Object, keepBody bool) (digest, error) {
+	raw, err := in.getListed(ctx, obj, 0)
 	if errors.Is(err, ErrTooLarge) {
 		return digest{}, nil
 	}
@@ -328,13 +350,13 @@ func inWindow(c candidate, from, to time.Time) bool {
 	return !c.sp.day.Before(from) && !dayEnd.After(to)
 }
 
-// eachBatch lists the prefixes and hands in-window objects to fn at most
-// fetchWorkers at a time (deduplicated, link-archive objects dropped). fn
+// eachPage lists the prefixes and hands in-window objects to fn one
+// page at a time (deduplicated, link-archive objects dropped). fn
 // returns reached=true once the limit is reached: with day partitions the
 // current partition is still finished (keys are not in time order) and only
 // later, older partitions are skipped; without partitions (whole-prefix
 // mode) every page is scanned, because listing order is not result order.
-func (in *Inbox) eachBatch(ctx context.Context, from, to time.Time, stats *AgentStats,
+func (in *Inbox) eachPage(ctx context.Context, from, to time.Time, stats *AgentStats,
 	fn func([]candidate) (reached bool, err error),
 ) error {
 	prefixes, partitioned := in.agentPrefixes(from, to)
@@ -370,13 +392,11 @@ func (in *Inbox) eachBatch(ctx context.Context, from, to time.Time, stats *Agent
 					batch = append(batch, c)
 				}
 			}
-			for start := 0; start < len(batch); start += fetchWorkers {
-				r, err := fn(batch[start:min(start+fetchWorkers, len(batch))])
-				if err != nil {
-					return err
-				}
-				reached = reached || r
+			r, err := fn(batch)
+			if err != nil {
+				return err
 			}
+			reached = reached || r
 			if page.NextToken == "" {
 				break
 			}
@@ -389,51 +409,131 @@ func (in *Inbox) eachBatch(ctx context.Context, from, to time.Time, stats *Agent
 	return nil
 }
 
-// headerBatch reads the headers of every candidate concurrently.
-func (in *Inbox) headerBatch(ctx context.Context, batch []candidate, stats *AgentStats) ([]agentHeaders, []bool, error) {
-	hs := make([]agentHeaders, len(batch))
-	oks := make([]bool, len(batch))
-	err := parallel(ctx, len(batch), func(i int) error {
-		h, ok, err := in.readAgentHeaders(ctx, batch[i].obj.Key)
-		hs[i], oks[i] = h, ok
-		return err
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, ok := range oks {
-		stats.Scanned++
-		if ok {
-			stats.HeaderFetches++
-		} else {
-			stats.ParseErrors++
-		}
-	}
-	return hs, oks, nil
+const agentWorkers = 20
+
+type agentFilter func(context.Context, candidate, agentHeaders, *AgentStats) (*AgentMatch, error)
+
+type scanResult struct {
+	match *AgentMatch
+	stats AgentStats
 }
 
-// digestBatch reads the whole messages at idx concurrently (at most
-// fetchWorkers, the batch size) and keeps only their digests.
-func (in *Inbox) digestBatch(ctx context.Context, batch []candidate, idx []int, keepBody bool, stats *AgentStats) (map[int]digest, error) {
-	out := make([]digest, len(idx))
-	err := parallel(ctx, len(idx), func(i int) error {
-		d, err := in.digestMessage(ctx, batch[idx[i]].obj.Key, keepBody)
-		out[i] = d
-		return err
+func (in *Inbox) evaluate(ctx context.Context, c candidate, filter agentFilter) (scanResult, error) {
+	var r scanResult
+	h, ok, err := in.readAgentHeaders(ctx, c.obj)
+	if err != nil {
+		return r, err
+	}
+	if !ok {
+		r.stats.ParseErrors++
+		return r, nil
+	}
+	// This API counter counts successful header reads, including cache hits.
+	r.stats.HeaderFetches++
+	r.match, err = filter(ctx, c, h, &r.stats)
+	return r, err
+}
+
+// scanPage keeps a sliding window of work ahead of the ordered consumer.
+// Each slot holds one result and is reused only after it is drained. Workers
+// can therefore publish even when cancellation stops the consumer.
+func (in *Inbox) scanPage(parent context.Context, page []candidate, stats *AgentStats, filter agentFilter, accept func(AgentMatch)) error {
+	if len(page) == 0 {
+		return parent.Err()
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	var wg sync.WaitGroup
+	defer func() { cancel(nil); wg.Wait() }()
+	window := min(len(page), 4*agentWorkers)
+	slots := make([]chan scanResult, window)
+	jobs := make(chan int, window)
+	for i := range slots {
+		slots[i] = make(chan scanResult, 1)
+		jobs <- i
+	}
+	for range min(agentWorkers, len(page)) {
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case i := <-jobs:
+					if ctx.Err() != nil {
+						return
+					}
+					r, err := in.evaluate(ctx, page[i], filter)
+					if err != nil {
+						cancel(err)
+						return
+					}
+					slots[i%window] <- r
+				}
+			}
+		})
+	}
+	for i := range page {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case r := <-slots[i%window]:
+			if i+window < len(page) {
+				jobs <- i + window
+			}
+			stats.Scanned++
+			stats.HeaderFetches += r.stats.HeaderFetches
+			stats.FullFetches += r.stats.FullFetches
+			stats.ParseErrors += r.stats.ParseErrors
+			stats.UnauthenticatedSkipped += r.stats.UnauthenticatedSkipped
+			stats.UnauthenticatedUnchecked += r.stats.UnauthenticatedUnchecked
+			if r.match != nil {
+				accept(*r.match)
+			}
+		}
+	}
+	return context.Cause(ctx)
+}
+
+// Only targeted searches can skip older partitions. Fuzzy scores can
+// improve on any day. Never schedule speculative reads of another page.
+func (in *Inbox) scan(ctx context.Context, from, to time.Time, limit int, targeted bool, filter agentFilter) ([]AgentMatch, AgentStats, error) {
+	var stats AgentStats
+	var matches []AgentMatch
+	less := bestFirst
+	if targeted {
+		less = newestFirst
+	}
+	accept := func(m AgentMatch) {
+		// Insert after ties to preserve listing order across pages.
+		i := sort.Search(len(matches), func(i int) bool { return less(m, matches[i]) })
+		if i >= limit {
+			return
+		}
+		if len(matches) < limit {
+			matches = append(matches, AgentMatch{})
+		}
+		copy(matches[i+1:], matches[i:])
+		matches[i] = m
+	}
+	err := in.eachPage(ctx, from, to, &stats, func(page []candidate) (bool, error) {
+		err := in.scanPage(ctx, page, &stats, filter, accept)
+		return targeted && len(matches) >= limit, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
-	m := make(map[int]digest, len(idx))
-	for i, j := range idx {
-		if out[i].ok {
+	return matches, stats, nil
+}
+
+func (in *Inbox) openMatch(ctx context.Context, obj Object, body bool, stats *AgentStats) (digest, error) {
+	d, err := in.digestMessage(ctx, obj, body)
+	if err == nil {
+		if d.ok {
 			stats.FullFetches++
 		} else {
 			stats.ParseErrors++
 		}
-		m[j] = out[i]
 	}
-	return m, nil
+	return d, err
 }
 
 func matchFor(c candidate, h agentHeaders) AgentMatch {
@@ -442,14 +542,6 @@ func matchFor(c candidate, h agentHeaders) AgentMatch {
 		ReceivedAt: isoformat(c.obj.LastModified), SizeBytes: c.obj.Size,
 		SenderAuthenticated: h.authenticated, sortAt: c.obj.LastModified.UTC(),
 	}
-}
-
-func trimToLimit(matches []AgentMatch, limit int, less func(a, b AgentMatch) bool) []AgentMatch {
-	sort.SliceStable(matches, func(i, j int) bool { return less(matches[i], matches[j]) })
-	if len(matches) > limit {
-		matches = matches[:limit]
-	}
-	return matches
 }
 
 func newestFirst(a, b AgentMatch) bool { return a.sortAt.After(b.sortAt) }
@@ -463,7 +555,6 @@ func bestFirst(a, b AgentMatch) bool {
 
 // AgentSearch is the targeted search (search_emails).
 func (in *Inbox) AgentSearch(ctx context.Context, q AgentQuery) ([]AgentMatch, AgentStats, error) {
-	var stats AgentStats
 	subject := strings.ToLower(q.SubjectContains)
 	recipient := strings.ToLower(q.RecipientContains)
 	sender := strings.ToLower(q.SenderContains)
@@ -475,69 +566,41 @@ func (in *Inbox) AgentSearch(ctx context.Context, q AgentQuery) ([]AgentMatch, A
 	}
 	authOff := in.SenderAuthOff()
 	needFull := q.HasPayload != nil || q.IncludeBodyPreview
-	var matches []AgentMatch
-	err := in.eachBatch(ctx, q.From, q.To, &stats, func(batch []candidate) (bool, error) {
-		hs, oks, err := in.headerBatch(ctx, batch, &stats)
-		if err != nil {
-			return false, err
+	return in.scan(ctx, q.From, q.To, q.MaxResults, true, func(ctx context.Context, c candidate, h agentHeaders, stats *AgentStats) (*AgentMatch, error) {
+		lowerSubject := strings.ToLower(h.subject)
+		if subject != "" && !strings.Contains(lowerSubject, subject) ||
+			len(keywords) > 0 && !containsAny(lowerSubject, keywords) ||
+			sender != "" && !senderFilterMatches(sender, h.from, authOff) ||
+			recipient != "" && !strings.Contains(strings.ToLower(h.to), recipient) {
+			return nil, nil
 		}
-		var picks []int
-		for i := range batch {
-			if !oks[i] {
-				continue
+		if !authOff && !h.authenticated {
+			// Never open an untrusted message. It is "skipped" when the
+			// header filters alone decide the match; with a payload filter
+			// whether it would match is unknown, so it is "unchecked".
+			if q.HasPayload == nil {
+				stats.UnauthenticatedSkipped++
+			} else {
+				stats.UnauthenticatedUnchecked++
 			}
-			h := hs[i]
-			lowerSubject := strings.ToLower(h.subject)
-			if subject != "" && !strings.Contains(lowerSubject, subject) ||
-				len(keywords) > 0 && !containsAny(lowerSubject, keywords) ||
-				sender != "" && !senderFilterMatches(sender, h.from, authOff) ||
-				recipient != "" && !strings.Contains(strings.ToLower(h.to), recipient) {
-				continue
-			}
-			if !authOff && !h.authenticated {
-				// Never open an untrusted message. It is "skipped" when the
-				// header filters alone decide the match; with a payload filter
-				// whether it would match is unknown, so it is "unchecked".
-				if q.HasPayload == nil {
-					stats.UnauthenticatedSkipped++
-				} else {
-					stats.UnauthenticatedUnchecked++
-				}
-				continue
-			}
-			picks = append(picks, i)
+			return nil, nil
 		}
-		var full map[int]digest
-		if needFull && len(picks) > 0 {
-			if full, err = in.digestBatch(ctx, batch, picks, false, &stats); err != nil {
-				return false, err
+		m := matchFor(c, h)
+		if needFull {
+			d, err := in.openMatch(ctx, c.obj, false, stats)
+			if err != nil || !d.ok {
+				return nil, err
+			}
+			m.Opened, m.Attachments, m.DownloadLinks = true, d.attachments, d.links
+			if q.HasPayload != nil && (len(d.attachments)+len(d.links) > 0) != *q.HasPayload {
+				return nil, nil
+			}
+			if q.IncludeBodyPreview {
+				m.BodyPreview = d.preview
 			}
 		}
-		for _, i := range picks {
-			m := matchFor(batch[i], hs[i])
-			if needFull {
-				d := full[i]
-				if !d.ok {
-					continue
-				}
-				m.Opened, m.Attachments, m.DownloadLinks = true, d.attachments, d.links
-				if q.HasPayload != nil && (len(d.attachments)+len(d.links) > 0) != *q.HasPayload {
-					continue
-				}
-				if q.IncludeBodyPreview {
-					m.BodyPreview = d.preview
-				}
-			}
-			matches = append(matches, m)
-		}
-		reached := len(matches) >= q.MaxResults
-		matches = trimToLimit(matches, q.MaxResults, newestFirst)
-		return reached, nil
+		return &m, nil
 	})
-	if err != nil {
-		return nil, stats, err
-	}
-	return trimToLimit(matches, q.MaxResults, newestFirst), stats, nil
 }
 
 func containsAny(text string, terms []string) bool {
@@ -599,7 +662,6 @@ func fuzzyMatched(hits []string, total int, matchAll bool) bool {
 // message's body is never read: when only its body could still decide the
 // match it is counted as unchecked.
 func (in *Inbox) AgentFuzzy(ctx context.Context, q AgentFuzzyQuery) ([]AgentMatch, AgentStats, error) {
-	var stats AgentStats
 	var keywords []fuzzyKeyword
 	for _, k := range q.Keywords {
 		if t := strings.TrimSpace(k); t != "" {
@@ -613,66 +675,35 @@ func (in *Inbox) AgentFuzzy(ctx context.Context, q AgentFuzzyQuery) ([]AgentMatc
 		}
 		return ""
 	}
-	var matches []AgentMatch
-	err := in.eachBatch(ctx, q.From, q.To, &stats, func(batch []candidate) (bool, error) {
-		hs, oks, err := in.headerBatch(ctx, batch, &stats)
-		if err != nil {
-			return false, err
+	return in.scan(ctx, q.From, q.To, q.MaxResults, false, func(ctx context.Context, c candidate, h agentHeaders, stats *AgentStats) (*AgentMatch, error) {
+		trusted := authOff || h.authenticated
+		headerHits := fuzzyHits(keywords, headerText(h), h.from, q.Sender, authOff)
+		if !trusted {
+			switch {
+			case fuzzyMatched(headerHits, len(keywords), q.MatchAll):
+				stats.UnauthenticatedSkipped++
+			case q.Body:
+				stats.UnauthenticatedUnchecked++
+			}
+			return nil, nil
 		}
-		var open []int
-		for i := range batch {
-			if !oks[i] {
-				continue
+		m := matchFor(c, h)
+		hits := headerHits
+		if q.Body {
+			d, err := in.openMatch(ctx, c.obj, true, stats)
+			if err != nil || !d.ok {
+				return nil, err
 			}
-			trusted := authOff || hs[i].authenticated
-			headerHits := fuzzyHits(keywords, headerText(hs[i]), hs[i].from, q.Sender, authOff)
-			if !trusted {
-				switch {
-				case fuzzyMatched(headerHits, len(keywords), q.MatchAll):
-					stats.UnauthenticatedSkipped++
-				case q.Body:
-					stats.UnauthenticatedUnchecked++
-				}
-				continue
-			}
-			if q.Body {
-				open = append(open, i)
-			} else if fuzzyMatched(headerHits, len(keywords), q.MatchAll) {
-				m := matchFor(batch[i], hs[i])
-				scoreMatch(&m, headerHits, len(keywords))
-				matches = append(matches, m)
-			}
+			searchable := strings.TrimSpace(headerText(h) + " " + d.body)
+			hits = fuzzyHits(keywords, searchable, h.from, q.Sender, authOff)
+			m.Opened, m.Attachments, m.DownloadLinks = true, d.attachments, d.links
 		}
-		if len(open) > 0 {
-			full, err := in.digestBatch(ctx, batch, open, true, &stats)
-			if err != nil {
-				return false, err
-			}
-			for _, i := range open {
-				d := full[i]
-				if !d.ok {
-					continue
-				}
-				searchable := strings.TrimSpace(headerText(hs[i]) + " " + d.body)
-				hits := fuzzyHits(keywords, searchable, hs[i].from, q.Sender, authOff)
-				if !fuzzyMatched(hits, len(keywords), q.MatchAll) {
-					continue
-				}
-				m := matchFor(batch[i], hs[i])
-				m.Opened, m.Attachments, m.DownloadLinks = true, d.attachments, d.links
-				scoreMatch(&m, hits, len(keywords))
-				matches = append(matches, m)
-			}
+		if !fuzzyMatched(hits, len(keywords), q.MatchAll) {
+			return nil, nil
 		}
-		// Ranking is by match_score first, so an older partition can still
-		// hold a better match: never stop early, only keep the best bounded set.
-		matches = trimToLimit(matches, q.MaxResults, bestFirst)
-		return false, nil
+		scoreMatch(&m, hits, len(keywords))
+		return &m, nil
 	})
-	if err != nil {
-		return nil, stats, err
-	}
-	return trimToLimit(matches, q.MaxResults, bestFirst), stats, nil
 }
 
 func scoreMatch(m *AgentMatch, hits []string, total int) {
