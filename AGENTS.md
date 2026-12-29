@@ -258,9 +258,12 @@ module only when it clearly earns its keep. Direct dependencies today:
 `aws-sdk-go-v2` (S3), `modernc.org/sqlite` (pure-Go SQLite, so the binary
 stays CGO-free), `golang.org/x/net/html` (sanitizer parsing) and
 `golang.org/x/text` (charsets, Unicode normalization). Dependabot proposes
-updates (daily, cooldown of 7 days (3 for patch releases), grouped;
-`.github/dependabot.yml`); a human merges those routine refreshes once CI is
-green so drift stays small. Out-of-cycle manual bumps are merged only when the
+updates (daily, cooldown of 7 days (3 for patch releases), grouped for
+minor+patch and separate for majors; `.github/dependabot.yml`); Dependabot PRs
+(both routine minor+patch refreshes and major version bumps) are merged
+routinely once CI is green and Codex review is clean — either by a human or by
+the pre-authorized on-duty production-support sweep — so drift stays small.
+Out-of-cycle manual bumps are merged only when the
 bump earns it — a security fix whose code path we use, a security scanner
 update (such as CodeQL), or a specific commit we need. On a
 CVE, check reachability first (govulncheck does this in CI).
